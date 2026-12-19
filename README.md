@@ -140,6 +140,10 @@ Guidance:
 - **Noise levels** are stratified per batch (each row draws `t` from a
   different slice of [0, 1]) to reduce variance of the `1/t`-weighted loss.
 - **EMA** (decay 0.999) is maintained throughout; sample from EMA weights.
+- **Validation**: the last 5% of the data is held out (`--val-fraction`, 0
+  disables). Every `--eval-every` steps the trainer prints the diffusion loss
+  on both splits, with the same fixed noise, overall and for low (`t` < 1/3),
+  mid and high (`t` > 2/3) noise. A growing train/val gap means overfitting.
 - Watch `masked_acc` and eval diffusion loss; both should improve steadily.
   The diffusion loss is an upper bound on negative log-likelihood per token
   (normalised by block length), so it is comparable across runs with the

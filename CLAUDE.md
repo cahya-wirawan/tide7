@@ -53,6 +53,8 @@ Any change to the recurrence must be made in all three. The tests compare only s
 
 **Distributed training.** `diffusion_loss` runs the model several times per backward and reads its attributes, so DDP must wrap `DiffusionLossModule(model)`, never `Tide7` itself. `find_unused_parameters=True` is required because self-conditioning and routed experts may be unused in a step. To test `torchrun` without GPUs, set `CUDA_VISIBLE_DEVICES=` (uses gloo).
 
+**Validation.** `train.py` holds out the last `--val-fraction` (default 0.05) of the token stream and prints train and val eval losses, overall and per noise band. Two cases where the val loss is not a real held-out measure: the built-in corpus (one paragraph repeated 200 times), and resuming a checkpoint that was trained with a smaller `--val-fraction`.
+
 **Checkpoints** are dicts with `config`, `chars` (None for token data), `model`, `ema`, `optimiser`, `step`. `generate.py` rebuilds the model from the saved `config`. `train.py --resume` does not: it rebuilds from CLI flags, so pass the same preset and overrides. In char mode the vocabulary is derived from the text plus `--prompt`, so changing either can change the vocab size. On resume, `--steps` means additional steps and the LR schedule restarts.
 
 ## Known issues

@@ -244,6 +244,24 @@ def test_moe_aux_and_dense_mode():
     assert out.aux_loss == 0
 
 
+def test_validation_split_is_held_out():
+    from train import TokenData, split_data
+
+    data = torch.arange(1000)
+    train, val = split_data(data, 0.1, seq_len=32)
+    assert torch.equal(torch.cat([train, val]), data) and len(val) == 100
+    assert TokenData(train, 32, seed=0).batch(500, "cpu").max() < 900
+    assert TokenData(val, 32, seed=0).batch(500, "cpu").min() >= 900
+    train, val = split_data(data, 0.0, seq_len=32)
+    assert len(train) == 1000 and val is None
+    for fraction in (0.01, 0.99, 1.0, -0.1):  # too short on one side, or invalid
+        try:
+            split_data(data, fraction, seq_len=32)
+        except ValueError:
+            continue
+        raise AssertionError(f"val_fraction={fraction} must be rejected")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(dict(globals()).items()):
         if name.startswith("test_"):

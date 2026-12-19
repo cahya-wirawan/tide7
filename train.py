@@ -87,6 +87,23 @@ class TokenData:
         return batch.to(device, non_blocking=True)
 
 
+def split_data(data, val_fraction: float, seq_len: int):
+    """Hold out the last ``val_fraction`` of the stream.  Returns (train, val);
+    val is None when ``val_fraction`` is 0.  The split is contiguous, so no
+    training window overlaps the validation text."""
+    if not 0.0 <= val_fraction < 1.0:
+        raise ValueError("val_fraction must be in [0, 1)")
+    n_val = int(len(data) * val_fraction)
+    n_train = len(data) - n_val
+    if n_train <= seq_len or (val_fraction > 0 and n_val <= seq_len):
+        raise ValueError(
+            f"train ({n_train}) and validation ({n_val}) splits must each be "
+            f"longer than one example ({seq_len} tokens); use more data, a "
+            f"different val_fraction (0 disables validation), or a shorter context"
+        )
+    return data[:n_train], data[n_train:] if val_fraction > 0 else None
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -98,6 +115,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--token-dtype", choices=["uint16", "uint32"], default="uint16")
     p.add_argument("--vocab-size", type=int, default=None,
                    help="required with --token-file")
+    p.add_argument("--val-fraction", type=float, default=0.05,
+                   help="held out from the end of the data for eval (0 disables)")
     # Model
     p.add_argument("--preset", choices=["tiny", "small", "base", "large"], default="tiny")
     p.add_argument("--block-size", type=int, default=None, help="override preset block size")
@@ -185,6 +204,10 @@ def main() -> None:
         config.chunk_size = args.chunk_size
     context_len = args.context_len if args.context_len is not None else config.block_size
     seq_len = context_len + config.block_size
+    try:
+        train_split, val_split = split_data(data, args.val_fraction, seq_len)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     model = Tide7(config).to(device)
     ema_model = copy.deepcopy(model).eval()
@@ -228,13 +251,15 @@ def main() -> None:
                           if torch.cuda.is_available() else None,
                           find_unused_parameters=True)
 
-    train_data = TokenData(data, seq_len, seed=args.seed + 1000 * rank)
+    train_data = TokenData(train_split, seq_len, seed=args.seed + 1000 * rank)
     tokens_per_step = args.batch_size * args.grad_accum * world_size * config.block_size
     if is_main:
         print(f"device={device} world_size={world_size} preset={args.preset} "
               f"vocab={vocab_size} params={model.num_parameters():,} "
               f"context={context_len} block={config.block_size} "
-              f"supervised tokens/step={tokens_per_step:,}")
+              f"supervised tokens/step={tokens_per_step:,} "
+              f"train tokens={len(train_split):,} "
+              f"val tokens={len(val_split) if val_split is not None else 0:,}")
 
     def save_checkpoint(step: int) -> None:
         if not is_main:
@@ -249,26 +274,31 @@ def main() -> None:
             "step": step,
         }, args.out)
 
-    def evaluate() -> float:
-        # Fixed RNG and fixed noise levels: the 1/t-weighted loss is very
+    def evaluate(split) -> tuple[float, dict[str, float]]:
+        """Mean diffusion loss on ``split``, overall and per noise band."""
+        # Fixed windows, masks and noise levels: the 1/t-weighted loss is very
         # high-variance under random t, so eval must be deterministic to be
         # comparable across checkpoints.  fork_rng restores the CPU and CUDA
         # states afterwards, so eval does not disturb the training noise.
         model.eval()
-        losses = []
-        fixed_eval = TokenData(data, seq_len, seed=12345)
-        eval_batches = [fixed_eval.batch(args.batch_size, device) for _ in range(10)]
-        t_eval = torch.linspace(0.05, 0.95, args.batch_size, device=device)
+        levels = [0.05 + 0.1 * i for i in range(10)]  # one batch per level
+        bands: dict[str, list[float]] = {"low": [], "mid": [], "high": []}
+        eval_data = TokenData(split, seq_len, seed=12345)
         rng_devices = [local_rank] if torch.cuda.is_available() else []
         with torch.no_grad(), torch.random.fork_rng(devices=rng_devices):
             torch.manual_seed(999)
-            for batch in eval_batches:
-                losses.append(diffusion_loss(
-                    model, batch, context_len=context_len,
-                    calibration_weight=args.calibration_weight, t=t_eval,
-                ).diffusion.item())
+            for level in levels:
+                loss = diffusion_loss(
+                    model, eval_data.batch(args.batch_size, device),
+                    context_len=context_len,
+                    calibration_weight=args.calibration_weight,
+                    t=torch.full((args.batch_size,), level, device=device),
+                ).diffusion.item()
+                band = "low" if level < 1 / 3 else "mid" if level < 2 / 3 else "high"
+                bands[band].append(loss)
         model.train()
-        return sum(losses) / len(losses)
+        mean = sum(sum(losses) for losses in bands.values()) / len(levels)
+        return mean, {name: sum(losses) / len(losses) for name, losses in bands.items()}
 
     # ---- training loop -----------------------------------------------------
     model.train()
@@ -315,7 +345,13 @@ def main() -> None:
                   flush=True)
             running = {"total": 0.0, "diffusion": 0.0, "acc": 0.0, "n": 0}
         if is_main and args.eval_every and step % args.eval_every == 0:
-            print(f"  eval diffusion loss {evaluate():.4f}", flush=True)
+            for name, split in (("train", train_split), ("val", val_split)):
+                if split is None:
+                    continue
+                mean, bands = evaluate(split)
+                detail = "  ".join(f"{band} {value:.4f}" for band, value in bands.items())
+                print(f"  eval {name:5s} diffusion {mean:.4f}  "
+                      f"(by noise: {detail})", flush=True)
         if args.save_every and step % args.save_every == 0:
             save_checkpoint(step)
 
