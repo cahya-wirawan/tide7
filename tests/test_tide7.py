@@ -1,0 +1,252 @@
+"""Tests for TIDE-7.  Run with pytest, or directly: python tests/test_tide7.py"""
+
+import copy
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import torch
+import torch.nn.functional as F
+
+from tide7 import (DiffusionLossModule, Tide7, Tide7Config, delta_scan,
+                   delta_scan_chunked, diffusion_loss, generate, preset)
+
+
+def small_model(num_experts: int = 2) -> Tide7:
+    torch.manual_seed(0)
+    config = Tide7Config(
+        vocab_size=40, d_model=64, n_layer=4, n_head=4, head_dim=16,
+        block_size=16, max_len=256, num_experts=num_experts,
+        head_rank=32, decay_rank=8,
+    )
+    return Tide7(config)
+
+
+def test_delta_scan_matches_manual_recurrence():
+    torch.manual_seed(1)
+    B, L, H, Dh = 2, 7, 3, 5
+    k = F.normalize(torch.randn(B, L, H, Dh), dim=-1)
+    a = F.normalize(torch.randn(B, L, H, Dh), dim=-1)
+    v, r = torch.randn(B, L, H, Dh), torch.sigmoid(torch.randn(B, L, H, Dh))
+    alpha = torch.rand(B, L, H, Dh) * 0.9 + 0.05
+    write, erase = torch.rand(B, L, H), torch.rand(B, L, H)
+    out, final = delta_scan(k, v, r, a, alpha, write, erase)
+
+    state = torch.zeros(B, H, Dh, Dh)
+    expected = []
+    for t in range(L):
+        state = state * alpha[:, t][:, :, None, :]
+        state = state - erase[:, t][:, :, None, None] * \
+            torch.einsum("bhvk,bhk->bhv", state, a[:, t])[:, :, :, None] * \
+            a[:, t][:, :, None, :]
+        state = state + write[:, t][:, :, None, None] * \
+            v[:, t][:, :, :, None] * k[:, t][:, :, None, :]
+        expected.append(torch.einsum("bhvk,bhk->bhv", state, r[:, t]))
+    assert torch.allclose(out, torch.stack(expected, dim=1), atol=1e-6)
+    assert torch.allclose(final, state, atol=1e-6)
+
+
+def _scan_inputs(B=2, L=53, H=4, Dh=16, alpha_lo=0.02, alpha_hi=0.99, seed=7):
+    torch.manual_seed(seed)
+    k = F.normalize(torch.randn(B, L, H, Dh), dim=-1)
+    a = F.normalize(torch.randn(B, L, H, Dh), dim=-1)
+    v = torch.randn(B, L, H, Dh)
+    r = torch.sigmoid(torch.randn(B, L, H, Dh))
+    alpha = torch.rand(B, L, H, Dh) * (alpha_hi - alpha_lo) + alpha_lo
+    write, erase = torch.rand(B, L, H), torch.rand(B, L, H)
+    init = torch.randn(B, H, Dh, Dh) * 0.1
+    return k, v, r, a, alpha, write, erase, init
+
+
+def test_chunked_scan_matches_sequential():
+    # Includes strong decay (alpha down to 0.02), non-divisible length,
+    # and a non-zero initial state.
+    inputs = _scan_inputs()
+    out_ref, state_ref = delta_scan(*inputs)
+    for chunk_size in (1, 7, 16, 32):
+        out, state = delta_scan_chunked(*inputs, chunk_size=chunk_size)
+        assert torch.allclose(out, out_ref, atol=1e-5), chunk_size
+        assert torch.allclose(state, state_ref, atol=1e-5), chunk_size
+
+
+def test_chunked_scan_gradients_match():
+    k, v, r, a, alpha, write, erase, init = _scan_inputs(L=48)
+    grads = []
+    for fn in (delta_scan, lambda *x: delta_scan_chunked(*x, chunk_size=16)):
+        kk = k.clone().requires_grad_()
+        vv = v.clone().requires_grad_()
+        aa = alpha.clone().requires_grad_()
+        out, state = fn(kk, vv, r, a, aa, write, erase, init)
+        (out.sum() + state.sum()).backward()
+        grads.append((kk.grad, vv.grad, aa.grad))
+    for ref, got in zip(grads[0], grads[1]):
+        assert torch.allclose(ref, got, atol=1e-4)
+
+
+def test_chunked_scan_half_precision_and_cap():
+    inputs = [x.half() if x.is_floating_point() else x for x in _scan_inputs(L=32)]
+    out, state = delta_scan_chunked(*inputs, chunk_size=16)
+    assert out.dtype == torch.float16 and torch.isfinite(out.float()).all()
+    try:
+        delta_scan_chunked(*_scan_inputs(L=8), chunk_size=64)
+        raise AssertionError("chunk_size > 32 must be rejected")
+    except ValueError:
+        pass
+
+
+def test_model_scan_modes_agree():
+    torch.manual_seed(0)
+    models = []
+    for mode in ("sequential", "chunked"):
+        model = small_model()
+        model.config.scan_mode = mode
+        models.append(model.eval())
+    models[1].load_state_dict(models[0].state_dict())
+    x = torch.randint(0, 41, (2, 24))
+    with torch.no_grad():
+        hidden = [m(x, t=torch.tensor([0.7, 0.3])).hidden for m in models]
+    assert torch.allclose(hidden[0], hidden[1], atol=1e-5)
+
+
+def test_forward_shapes_and_active_logits():
+    model = small_model()
+    x = torch.randint(0, 41, (3, 20))  # includes mask id 40
+    out = model(x, t=torch.rand(3))
+    assert out.logits.shape == (3, 20, 40)  # no [MASK] logit
+    assert out.confidence_logits.shape == (3, 20)
+    positions = torch.zeros(3, 20, dtype=torch.bool)
+    positions[:, :5] = True
+    active = model(x, t=torch.rand(3), logit_positions=positions)
+    assert active.logits.shape == (15, 40)  # factorised head, active only
+
+
+def test_noise_adaptive_decay_direction():
+    """Higher noise -> alpha closer to 1 (longer horizon), at init."""
+    model = small_model()
+    mix = model.blocks[0].time_mix
+    x = torch.randn(2, 6, model.config.d_model)
+    uncertainty = torch.zeros(2, 6)
+    alpha_low = mix.decay_alpha(x, torch.tensor([0.05, 0.05]), uncertainty)
+    alpha_high = mix.decay_alpha(x, torch.tensor([0.95, 0.95]), uncertainty)
+    assert (alpha_high > alpha_low).all()
+    # Uncertainty shortens the horizon.
+    alpha_uncertain = mix.decay_alpha(x, torch.tensor([0.5, 0.5]),
+                                      torch.ones(2, 6))
+    alpha_certain = mix.decay_alpha(x, torch.tensor([0.5, 0.5]), uncertainty)
+    assert (alpha_uncertain < alpha_certain).all()
+
+
+def test_masked_tokens_barely_write():
+    """A revealed token must influence later positions far more than a mask."""
+    model = small_model().eval()
+    base = torch.full((1, 12), model.mask_id)
+    with_token = base.clone()
+    with_token[0, 0] = 5
+    with torch.no_grad():
+        hidden_mask = model(base, t=torch.tensor([0.9])).hidden[0, 8]
+        hidden_token = model(with_token, t=torch.tensor([0.9])).hidden[0, 8]
+    assert (hidden_token - hidden_mask).norm() > 1e-3
+
+
+def test_bidirectional_context():
+    model = small_model().eval()
+    x = torch.full((1, 12), model.mask_id)
+    x[0, 0] = 3
+    with torch.no_grad():
+        before = model(x, t=torch.tensor([0.9])).hidden[0, 5]
+        x[0, 11] = 7
+        after = model(x, t=torch.tensor([0.9])).hidden[0, 5]
+    assert not torch.allclose(before, after, atol=1e-6)
+
+
+def test_local_global_pattern():
+    config = preset("base", vocab_size=1000)
+    kinds = ["global" if config.is_global_layer(i) else "local"
+             for i in range(config.n_layer)]
+    assert kinds.count("global") == 6 and kinds.count("local") == 18
+
+
+def test_loss_backward_with_all_terms():
+    model = small_model()
+    ema = copy.deepcopy(model).eval()
+    x0 = torch.randint(0, 40, (4, 32))  # 16 context + 16 target block
+    loss = diffusion_loss(
+        model, x0, context_len=16, ema_model=ema,
+        consistency_weight=1.0, calibration_weight=0.1, self_cond_prob=1.0,
+    )
+    loss.total.backward()
+    for value in [loss.total, loss.diffusion, loss.consistency,
+                  loss.calibration, loss.aux]:
+        assert torch.isfinite(value)
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_ddp_loss_matches_plain_loss():
+    """DDP around the loss module: all loss terms, two steps, same gradients."""
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    plain = small_model()
+    wrapped = copy.deepcopy(plain)
+    ema = copy.deepcopy(plain).eval()
+    x0 = torch.randint(0, 40, (4, 32))
+    with tempfile.TemporaryDirectory() as tmp:
+        dist.init_process_group("gloo", init_method=f"file://{tmp}/init",
+                                rank=0, world_size=1)
+        try:
+            ddp = DDP(DiffusionLossModule(wrapped), find_unused_parameters=True)
+            # self_cond_prob=0 leaves self_cond_proj unused in the first step.
+            for self_cond_prob in (0.0, 1.0):
+                kwargs = dict(context_len=16, ema_model=ema, consistency_weight=1.0,
+                              self_cond_prob=self_cond_prob)
+                for loss_fn in (DiffusionLossModule(plain), ddp):
+                    torch.manual_seed(3)
+                    loss_fn(x0, **kwargs).total.backward()
+        finally:
+            dist.destroy_process_group()
+    for (name, p), q in zip(plain.named_parameters(), wrapped.parameters()):
+        assert (p.grad is None) == (q.grad is None), name
+        if p.grad is not None:
+            assert torch.allclose(p.grad, q.grad, atol=1e-6), name
+
+
+def test_prefix_states_condition_next_block():
+    model = small_model().eval()
+    block = torch.full((1, 16), model.mask_id)
+    with torch.no_grad():
+        plain = model(block, t=torch.tensor([1.0])).hidden
+        states = model.encode_states(torch.randint(0, 40, (1, 10)))
+        assert len(states) == model.config.n_layer
+        conditioned = model(block, t=torch.tensor([1.0]),
+                            prefix_states=states, position_offset=10).hidden
+    assert not torch.allclose(plain, conditioned, atol=1e-6)
+
+
+def test_generate_blockwise():
+    model = small_model()
+    ids = generate(model, prompt_ids=[1, 2, 3], max_new_tokens=40,
+                   steps_per_block=4, temperature=0.0, seed=0)
+    assert ids.shape == (43,)  # spans multiple 16-token blocks
+    assert ids[:3].tolist() == [1, 2, 3]
+    assert (ids != model.mask_id).all()
+    assert ids.max() < model.config.vocab_size
+
+
+def test_moe_aux_and_dense_mode():
+    moe = small_model(num_experts=4)
+    out = moe(torch.randint(0, 40, (2, 16)), t=torch.rand(2))
+    assert out.aux_loss > 0
+    dense = small_model(num_experts=0)
+    out = dense(torch.randint(0, 40, (2, 16)), t=torch.rand(2))
+    assert out.aux_loss == 0
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(dict(globals()).items()):
+        if name.startswith("test_"):
+            fn()
+            print(f"ok {name}")
+    print("all tests passed")

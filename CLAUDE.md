@@ -1,0 +1,61 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+TIDE-7 is a PyTorch research implementation of a blockwise masked-diffusion text model whose denoiser is a bidirectional RWKV-7-style delta-state network. `README.md` holds the design rationale, the training recipe (stages, LR, batch guidance) and known limitations.
+
+## Commands
+
+```bash
+source .venv/bin/activate              # Python 3.12 venv managed with uv
+# To recreate it (pytest is not in requirements.txt):
+#   uv venv --python 3.12 .venv
+#   uv pip install -r requirements.txt pytest "torch==2.12.0+cu126" \
+#     --extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match
+
+# Tests (run on CPU, a few seconds in total)
+python tests/test_tide7.py             # all tests, no pytest needed
+python -c "import sys; sys.path.insert(0,'tests'); import test_tide7 as t; t.test_generate_blockwise()"   # single test
+pytest tests/test_tide7.py::test_generate_blockwise                                                       # same, if pytest is installed
+
+# Quick end-to-end check on the built-in char corpus (use --out to avoid overwriting checkpoints/tide7.pt)
+python train.py --preset tiny --steps 300 --batch-size 8 --lr 3e-3 --prompt "the tide "
+python generate.py --checkpoint checkpoints/tide7.pt --prompt "the tide " --use-ema
+
+# Scan benchmark; also prints max error against the sequential reference
+python benchmarks/bench_scan.py [--device cuda]
+```
+
+No linter, formatter or package build is configured. Scripts import `tide7` from the repo root, so run them from there.
+
+## Architecture
+
+**Block-to-block flow.** The prompt or previous blocks are compressed into a list of per-layer forward states, each `(B, n_head, head_dim, head_dim)`. These are passed as `prefix_states` when denoising the next block, and `position_offset` must advance with them. There are two encoders that must stay equivalent:
+- `Tide7.encode_states` (`model.py`): no-grad, eval mode, used by `generate`.
+- `_prefix_states_with_grad` (`diffusion.py`): keeps gradients, used by `diffusion_loss`, so the context encoder trains with the denoiser.
+
+Both use `t=0`, all positions revealed and confidence 1. A training example is `context_len` clean tokens plus one target block; only the target is masked and supervised.
+
+**Noise/confidence-controlled memory** spans two places. `Tide7.forward` turns `revealed` and `confidence` into a `write_gate` and `uncertainty`; `BiDeltaTimeMix.decay_alpha` combines `uncertainty` and noise level `t` into the per-channel decay. `test_noise_adaptive_decay_direction` pins the signs: higher noise means a longer horizon, higher uncertainty a shorter one.
+
+**Three delta-scan implementations compute the same maths**, dispatched by `run_delta_scan` on `config.scan_mode`:
+- `delta_scan` (`"sequential"`): the reference loop.
+- `delta_scan_chunked` (`"chunked"`): the default, a WY-style triangular solve per chunk. `chunk_size` is capped at 32 for numerical stability.
+- `delta_scan_triton` (`"triton"`, `triton_scan.py`): CUDA only, power-of-two `head_dim`. Its backward pass recomputes through the chunked scan.
+
+Any change to the recurrence must be made in all three. The tests compare only sequential and chunked; Triton is compared only by the benchmark on CUDA.
+
+**Conventions**
+- `[MASK]` is id `vocab_size`: the embedding has `vocab_size + 1` rows, but the head emits `vocab_size` logits, so the mask is never predicted.
+- With `logit_positions` (bool mask), `ModelOutput.logits` is flattened to `(N_selected, V)` instead of `(B, L, V)`. The loss and the sampler both rely on this.
+- Zero-initialised layers (FiLM, `Wdecay2`, `self_cond_proj`, last confidence layer) are intentional.
+- Every `global_every`-th layer is "global"; it differs from local layers only in its decay initialisation.
+
+**Distributed training.** `diffusion_loss` runs the model several times per backward and reads its attributes, so DDP must wrap `DiffusionLossModule(model)`, never `Tide7` itself. `find_unused_parameters=True` is required because self-conditioning and routed experts may be unused in a step. To test `torchrun` without GPUs, set `CUDA_VISIBLE_DEVICES=` (uses gloo).
+
+**Checkpoints** are dicts with `config`, `chars` (None for token data), `model`, `ema`, `optimiser`, `step`. `generate.py` rebuilds the model from the saved `config`. `train.py --resume` does not: it rebuilds from CLI flags, so pass the same preset and overrides. In char mode the vocabulary is derived from the text plus `--prompt`, so changing either can change the vocab size. On resume, `--steps` means additional steps and the LR schedule restarts.
+
+## Known issues
+
+- **The sampler does not use the confidence head.** The `diffusion.py` docstring says it does, but `generate` commits tokens by the softmax probability of the sampled token. The head is only trained, through the calibration loss.
+- **Total length is limited.** Prompt plus generated tokens cannot exceed `max_len`, because `pos` is an absolute position table; `generate` raises `ValueError` past it.
