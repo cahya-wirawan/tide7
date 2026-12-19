@@ -40,7 +40,7 @@ Both use `t=0`, all positions revealed and confidence 1. A training example is `
 
 **Three delta-scan implementations compute the same maths**, dispatched by `run_delta_scan` on `config.scan_mode`:
 - `delta_scan` (`"sequential"`): the reference loop.
-- `delta_scan_chunked` (`"chunked"`): the default, a WY-style triangular solve per chunk. `chunk_size` is capped at 32 for numerical stability.
+- `delta_scan_chunked` (`"chunked"`): the default, a WY-style triangular solve per chunk. It rescales by up to `exp(chunk_size / 2 * MAX_DECAY)`, so `chunk_size <= 32` and `MAX_DECAY = 5` together keep float32 from overflowing; don't raise either alone.
 - `delta_scan_triton` (`"triton"`, `triton_scan.py`): CUDA only, power-of-two `head_dim`. Its backward pass recomputes through the chunked scan.
 
 Any change to the recurrence must be made in all three. The tests compare only sequential and chunked; Triton is compared only by the benchmark on CUDA.

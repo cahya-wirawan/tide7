@@ -107,6 +107,11 @@ class TimeEmbedding(nn.Module):
 # Delta-state scan
 # --------------------------------------------------------------------------- #
 
+# Largest per-token decay exponent.  Bounds the chunked scan's rescale factors
+# to exp(32 / 2 * 5) = e^80, inside float32 range (see delta_scan_chunked).
+MAX_DECAY = 5.0
+
+
 def delta_scan(
     k: torch.Tensor,       # (B, L, H, Dh) L2-normalised keys
     v: torch.Tensor,       # (B, L, H, Dh) values
@@ -165,7 +170,10 @@ def delta_scan_chunked(
     same unrolling with ``r_t`` in place of ``a_t``.  All decay ratios
     ``G_t/G_j <= 1``, so the formulation is stable; interaction matrices are
     computed as matmuls of decay-rescaled vectors (rescaled around the
-    chunk midpoint to bound magnitudes, hence the chunk-size cap of 32).
+    chunk midpoint to bound magnitudes).  The rescale factors span at most
+    half a chunk, so float32 (overflow near e^88) needs
+    ``chunk_size / 2 * max_decay < 88``: hence the chunk-size cap of 32
+    together with ``MAX_DECAY = 5``, i.e. ``alpha >= exp(-5)``.
 
     Complexity per chunk: O(C^2 * Dh) matmul work with O(1) sequential
     depth, versus O(C * Dh^2) work with O(C) depth for the reference loop.
@@ -204,22 +212,21 @@ def delta_scan_chunked(
         right = torch.stack([ac * torch.exp(ref - log_g),
                              kc * torch.exp(ref - log_g)])         # (2, BH, C, Dh)
         inter = torch.einsum("pbtd,qbjd->pqbtj", left, right)
-        aa, ka, ar, kr = inter[0, 0], inter[0, 1], inter[1, 0], inter[1, 1]
-
-        idx = torch.arange(C, device=k.device)
-        strict = (idx[None, :] < idx[:, None]).to(work_dtype)      # j < t
-        causal = (idx[None, :] <= idx[:, None]).to(work_dtype)     # j <= t
+        # Entries with j > t hold growing ratios that can overflow to inf, so
+        # drop them with tril; multiplying by a 0/1 mask would give inf * 0 = nan.
+        aa, ka = inter[0].tril(-1)                                 # j < t
+        ar, kr = inter[1].tril()                                   # j <= t
 
         # Solve (I + L) Y = RHS for the erase readouts Y.
         rhs = torch.einsum("bvk,btk->btv", state, g * ac)
-        rhs = rhs + torch.matmul(ka * strict[None] * wc[:, None, :], vc)
+        rhs = rhs + torch.matmul(ka * wc[:, None, :], vc)
         system = (torch.eye(C, device=k.device, dtype=work_dtype)[None]
-                  + aa * strict[None] * ec[:, None, :])
+                  + aa * ec[:, None, :])
         y = torch.linalg.solve_triangular(system, rhs, upper=False)
 
         out = torch.einsum("bvk,btk->btv", state, g * rc)
-        out = out - torch.matmul(ar * causal[None] * ec[:, None, :], y)
-        out = out + torch.matmul(kr * causal[None] * wc[:, None, :], vc)
+        out = out - torch.matmul(ar * ec[:, None, :], y)
+        out = out + torch.matmul(kr * wc[:, None, :], vc)
         outs.append(out)
 
         # Final state: decay S0 and every rank-1 update to the chunk end.
@@ -303,7 +310,7 @@ class BiDeltaTimeMix(nn.Module):
             + self.eta[None, None] * uncertainty[:, :, None, None]
             + lowrank
         )
-        return torch.exp(-F.softplus(decay).clamp(max=10.0))
+        return torch.exp(-F.softplus(decay).clamp(max=MAX_DECAY))
 
     def forward(
         self,

@@ -85,6 +85,31 @@ def test_chunked_scan_gradients_match():
         assert torch.allclose(ref, got, atol=1e-4)
 
 
+def test_chunked_scan_stable_at_maximum_decay():
+    """Strongest decay the model can emit: finite, and equal to the reference."""
+    from tide7.model import MAX_DECAY
+
+    mix = small_model().blocks[0].time_mix
+    with torch.no_grad():
+        mix.decay_base.fill_(100.0)
+    floor = mix.decay_alpha(torch.randn(1, 2, 64), torch.tensor([0.5]), torch.zeros(1, 2))
+    assert torch.allclose(floor, torch.full_like(floor, torch.tensor(-MAX_DECAY).exp()))
+
+    k, v, r, a, alpha, write, erase, init = _scan_inputs(L=64)
+    results = []
+    for fn in (delta_scan, delta_scan_chunked):  # default chunk size, 32
+        leaves = [x.clone().requires_grad_() for x in
+                  (k, v, r, a, torch.full_like(alpha, floor.max().item()), write, erase, init)]
+        out, state = fn(*leaves)
+        (out.sum() + state.sum()).backward()
+        results.append([out, state] + [x.grad for x in leaves])
+    for ref, got in zip(*results):
+        assert torch.isfinite(got).all()
+        # Relative to each tensor's scale: alpha gradients are large here, and
+        # float32 rounding of the log-decays costs about 2e-5.
+        assert (ref - got).abs().max() <= 1e-4 * ref.abs().max()
+
+
 def test_chunked_scan_half_precision_and_cap():
     inputs = [x.half() if x.is_floating_point() else x for x in _scan_inputs(L=32)]
     out, state = delta_scan_chunked(*inputs, chunk_size=16)
