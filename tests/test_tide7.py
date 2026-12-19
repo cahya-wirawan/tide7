@@ -244,6 +244,15 @@ def test_moe_aux_and_dense_mode():
     assert out.aux_loss == 0
 
 
+def test_moe_trains_under_bf16_autocast():
+    model = small_model(num_experts=4)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss = diffusion_loss(model, torch.randint(0, 40, (4, 32)), context_len=16)
+    loss.total.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters()
+               if p.grad is not None)
+
+
 def test_validation_split_is_held_out():
     from train import TokenData, split_data
 

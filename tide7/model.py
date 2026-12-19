@@ -390,7 +390,8 @@ class ChannelMixMoE(nn.Module):
             for expert_idx, expert in enumerate(self.experts):
                 selected = top_idx == expert_idx
                 if selected.any():
-                    routed[selected] = expert(flat[selected])
+                    # Under autocast the expert output is half precision.
+                    routed[selected] = expert(flat[selected]).to(routed.dtype)
             out = out + (routed * top_prob[:, None].to(flat.dtype)).view(B, L, D)
             # Switch-style load-balancing loss.
             fraction = F.one_hot(top_idx, self.config.num_experts).float().mean(0)
