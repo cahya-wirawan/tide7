@@ -314,6 +314,20 @@ def test_transformer_baseline_matches_interface():
     assert ids.shape == (23,)
 
 
+def test_generation_quality_score():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmarks"))
+    from generation_quality import score
+
+    vocabulary = {"house", "river", "nine"}
+    # First and last words are skipped; "the" and "zx" are too short.
+    real, error, distinct, n = score(
+        ["xx house the river qwer nine yy", "ab nine nine zx nine cd"], vocabulary)
+    assert n == 7
+    assert abs(real - 6 / 7) < 1e-9 and abs(distinct - 4 / 7) < 1e-9
+    assert error > 0
+    assert score(["one two"], vocabulary) == (0.0, 0.0, 0.0, 0)
+
+
 def test_generate_blockwise():
     model = small_model()
     ids = generate(model, prompt_ids=[1, 2, 3], max_new_tokens=40,

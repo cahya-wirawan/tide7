@@ -145,6 +145,17 @@ class TransformerDenoiser(Tide7):
         return [torch.cat([*(prefix_states or []), x], dim=1)]
 
 
+def load_model(path, device):
+    """A character-level TIDE-7 or Transformer checkpoint, in eval mode, and
+    the checkpoint dict."""
+    saved = torch.load(path, map_location=device, weights_only=False)
+    is_transformer = any(".Wqkv." in key for key in saved["model"])
+    config = Tide7Config.from_dict(saved["config"])
+    model = (TransformerDenoiser if is_transformer else Tide7)(config).to(device)
+    model.load_state_dict(saved["model"])
+    return model.eval(), saved
+
+
 NOISE_LEVELS = (0.1, 0.3, 0.5, 0.7, 0.9, 1.0)
 
 
@@ -196,12 +207,8 @@ def compare(argv: list[str]) -> None:
     print("loss at noise " + " ".join(f"{t:5.1f}" for t in NOISE_LEVELS))
     first = None
     for path, n in specs:
-        saved = torch.load(path, map_location=device, weights_only=False)
-        is_transformer = any(".Wqkv." in key for key in saved["model"])
-        config = Tide7Config.from_dict(saved["config"])
-        model = (TransformerDenoiser if is_transformer else Tide7)(config).to(device)
-        model.load_state_dict(saved["model"])
-        model.eval()
+        model, saved = load_model(path, device)
+        config = model.config
         stoi = {c: i for i, c in enumerate(saved["chars"])}
         generator = torch.Generator().manual_seed(0)
         size = longest + config.block_size
