@@ -27,7 +27,7 @@ python benchmarks/bench_scan.py [--device cuda]
 
 # Same-size Transformer trained with train.py's arguments, and a comparison of char-level
 # checkpoints (TIDE-7 or Transformer) that also tests whether older context is used
-python benchmarks/transformer_baseline.py train --preset tiny --text-file corpus.txt --context-len 256 --lr 1e-3 --out t256.pt
+python benchmarks/transformer_baseline.py train --preset tiny --text-file corpus.txt --context-len 256 --batch-size 256 --lr 5e-4 --warmup-steps 500 --steps 10000 --out t256.pt
 python benchmarks/transformer_baseline.py compare --text-file corpus.txt tide.pt:256 t256.pt:256   # PATH:CONTEXT_LEN
 ```
 

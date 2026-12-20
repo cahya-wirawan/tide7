@@ -4,7 +4,11 @@ Train a Transformer denoiser of the same parameter count with the normal
 trainer (any train.py arguments work):
 
     python benchmarks/transformer_baseline.py train --preset tiny \
-        --text-file corpus.txt --context-len 256 --lr 1e-3 --out t256.pt
+        --text-file corpus.txt --context-len 256 --batch-size 256 --lr 5e-4 \
+        --warmup-steps 500 --steps 10000 --out t256.pt
+
+It is slower to get going than TIDE-7: with small batches or --lr 3e-3 it stalls
+at character frequencies (about 2.86 nats on text8).  Check the loss gets past it.
 
 Compare character-level checkpoints on identical held-out passages.  Each is
 given as PATH:CONTEXT_LEN, with the context length it was trained with:
@@ -13,7 +17,7 @@ given as PATH:CONTEXT_LEN, with the context length it was trained with:
         tide.pt:256 t256.pt:256
 
 Embeddings, time conditioning, heads, loss and data are shared with TIDE-7;
-only the layers differ.  As in TIDE-7, context never sees the target block,
+only the layers differ, and positions, which are rotary.  As in TIDE-7, context never sees the target block,
 while the block sees the context and, in both directions, itself.
 """
 
@@ -32,6 +36,18 @@ from tide7 import ModelOutput, Tide7, Tide7Config
 from tide7.model import RMSNorm
 
 
+def rotary(positions: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """Rotation angles (L, head_dim / 2) for rotary position encoding."""
+    exponent = torch.arange(0, head_dim, 2, device=positions.device) / head_dim
+    return positions[:, None].float() * 10000.0 ** -exponent
+
+
+def rotate(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
+    a, b = x.chunk(2, dim=-1)
+    cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+    return torch.cat([a * cos - b * sin, a * sin + b * cos], dim=-1)
+
+
 class AttentionBlock(nn.Module):
     def __init__(self, d: int, n_head: int, d_ff: int, dropout: float):
         super().__init__()
@@ -46,14 +62,15 @@ class AttentionBlock(nn.Module):
         nn.init.zeros_(self.film.bias)
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x, t_emb, mask):
+    def forward(self, x, t_emb, mask, angles):
         """``t_emb``: (B, L, D), per position since context is always t=0."""
         B, L, D = x.shape
         scale, shift = self.film(t_emb).chunk(2, dim=-1)
         h = self.ln1(x) * (1.0 + scale) + shift
         q, k, v = (y.view(B, L, self.n_head, -1).transpose(1, 2)
                    for y in self.Wqkv(h).chunk(3, dim=-1))
-        h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        h = F.scaled_dot_product_attention(
+            rotate(q, angles), rotate(k, angles), v, attn_mask=mask)
         x = x + self.drop(self.Wo(h.transpose(1, 2).reshape(B, L, D)))
         return x + self.drop(self.ff(self.ln2(x)))
 
@@ -64,7 +81,10 @@ class TransformerDenoiser(Tide7):
 
     def __init__(self, config: Tide7Config):
         super().__init__(config)
-        target = sum(p.numel() for p in self.blocks.parameters()) / config.n_layer
+        # Match TIDE-7's size; its position table is replaced by rotary encoding.
+        target = (sum(p.numel() for p in self.blocks.parameters())
+                  + self.pos.weight.numel()) / config.n_layer
+        del self.pos
         d = config.d_model
         # Everything but the MLP: 4d^2 attention, FiLM, two norms.
         d_ff = round((target - 4 * d * d - (2 * d * d + 2 * d) - 2 * d) / (2 * d))
@@ -72,6 +92,14 @@ class TransformerDenoiser(Tide7):
             AttentionBlock(d, config.n_head, d_ff, config.dropout)
             for _ in range(config.n_layer)
         )
+        # GPT-style init, on the scale of the embeddings (std 0.02).  PyTorch's
+        # larger default drowns the token identity in the first attention
+        # average, and training stalls at character frequencies.
+        for block in self.blocks:
+            for layer in (block.Wqkv, block.ff[0]):
+                nn.init.normal_(layer.weight, std=0.02)
+            for layer in (block.Wo, block.ff[2]):
+                nn.init.normal_(layer.weight, std=0.02 / (2 * config.n_layer) ** 0.5)
 
     def forward(self, x_t, t, dt=None, revealed=None, confidence=None,
                 prefix_states=None, suffix_states=None, return_states=False,
@@ -88,7 +116,8 @@ class TransformerDenoiser(Tide7):
         if start < 0 or position_offset + L > self.config.max_len:
             raise ValueError("context and block must fit in positions [0, max_len)")
         positions = torch.arange(start, position_offset + L, device=x_t.device)
-        h = self.emb(torch.cat([context, x_t], dim=1)) + self.pos(positions)[None]
+        angles = rotary(positions, self.config.head_dim)
+        h = self.emb(torch.cat([context, x_t], dim=1))
         if self_cond_ids is not None:
             extra = self.self_cond_proj(self.emb(self_cond_ids))
             if self_cond_conf is not None:
@@ -103,7 +132,7 @@ class TransformerDenoiser(Tide7):
         mask = torch.ones(C + L, C + L, dtype=torch.bool, device=x_t.device)
         mask[:C, C:] = False  # context must not see the block
         for block in self.blocks:
-            h = block(h, t_emb, mask)
+            h = block(h, t_emb, mask, angles)
         h = self.ln_out(h[:, C:])
         return ModelOutput(
             logits=self.compute_logits(h, logit_positions),
