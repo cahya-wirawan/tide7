@@ -250,6 +250,35 @@ def test_prefix_states_condition_next_block():
     assert not torch.allclose(plain, conditioned, atol=1e-6)
 
 
+def test_transformer_baseline_matches_interface():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmarks"))
+    from transformer_baseline import TransformerDenoiser
+
+    tide = small_model(num_experts=0)
+    model = TransformerDenoiser(tide.config)
+    assert abs(model.num_parameters() / tide.num_parameters() - 1) < 0.01
+    diffusion_loss(model, torch.randint(0, 40, (4, 32)), context_len=16,
+                   self_cond_prob=1.0).total.backward()
+    assert model.blocks[0].Wqkv.weight.grad.abs().sum() > 0
+
+    model.eval()
+    context, block = torch.randint(0, 40, (2, 16)), torch.full((2, 16), model.mask_id)
+    t = torch.ones(2)
+    with torch.no_grad():
+        def hidden(ctx, blk):
+            return model(blk, t=t, prefix_states=model.encode_states(ctx),
+                         position_offset=16).hidden
+        base = hidden(context, block)
+        other = context.clone()
+        other[:, 0] = (other[:, 0] + 1) % 40
+        assert not torch.allclose(base, hidden(other, block), atol=1e-6)
+        late = block.clone()
+        late[:, -1] = 3
+        assert not torch.allclose(base[:, 0], hidden(context, late)[:, 0], atol=1e-6)
+    ids = generate(model, [1, 2, 3], max_new_tokens=20, steps_per_block=2, seed=0)
+    assert ids.shape == (23,)
+
+
 def test_generate_blockwise():
     model = small_model()
     ids = generate(model, prompt_ids=[1, 2, 3], max_new_tokens=40,
