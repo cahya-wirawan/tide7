@@ -104,6 +104,22 @@ def split_data(data, val_fraction: float, seq_len: int):
     return data[:n_train], data[n_train:] if val_fraction > 0 else None
 
 
+def param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict]:
+    """AdamW groups: weight decay on matrices only.
+
+    The memory-horizon parameters are (n_head, head_dim) but are not weight
+    matrices: shrinking them to 0 forces softplus(0) = ln 2 decay per token,
+    i.e. every channel forgets with a half-life of one token.
+    """
+    exempt = ("decay_base", "beta", "eta")
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        skip = param.ndim < 2 or "emb" in name or name.rsplit(".", 1)[-1] in exempt
+        (no_decay if skip else decay).append(param)
+    return [{"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0}]
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -233,13 +249,8 @@ def main() -> None:
     for param in ema_model.parameters():
         param.requires_grad_(False)
 
-    decay_params = [p for n, p in model.named_parameters()
-                    if p.ndim >= 2 and "emb" not in n]
-    no_decay_params = [p for n, p in model.named_parameters()
-                       if p.ndim < 2 or "emb" in n]
     optimiser = torch.optim.AdamW(
-        [{"params": decay_params, "weight_decay": args.weight_decay},
-         {"params": no_decay_params, "weight_decay": 0.0}],
+        param_groups(model, args.weight_decay),
         lr=args.lr, betas=(0.9, 0.95),
         fused=torch.cuda.is_available(),
     )
@@ -258,7 +269,12 @@ def main() -> None:
         model.load_state_dict(checkpoint["model"])
         ema_model.load_state_dict(checkpoint.get("ema", checkpoint["model"]))
         if "optimiser" in checkpoint:
-            optimiser.load_state_dict(checkpoint["optimiser"])
+            try:
+                optimiser.load_state_dict(checkpoint["optimiser"])
+            except ValueError:  # saved with different parameter groups
+                if is_main:
+                    print("checkpoint's optimiser state does not fit the current "
+                          "parameter groups; starting with a fresh optimiser")
         start_step = int(checkpoint.get("step", 0))
         if is_main:
             print(f"resumed from {args.resume} at step {start_step}")

@@ -295,6 +295,19 @@ def test_moe_trains_under_bf16_autocast():
                if p.grad is not None)
 
 
+def test_weight_decay_spares_memory_horizon():
+    from train import param_groups
+
+    model = small_model()
+    decay, no_decay = param_groups(model, 0.1)
+    assert decay["weight_decay"] == 0.1 and no_decay["weight_decay"] == 0.0
+    spared = {id(p) for p in no_decay["params"]}
+    mix = model.blocks[0].time_mix
+    assert all(id(p) in spared for p in (mix.decay_base, mix.beta, mix.eta))
+    assert id(mix.Wk.weight) not in spared
+    assert len(decay["params"]) + len(no_decay["params"]) == len(list(model.parameters()))
+
+
 def test_validation_split_is_held_out():
     from train import TokenData, split_data
 
