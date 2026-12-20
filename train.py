@@ -34,6 +34,7 @@ blockwise generation.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import math
 import os
@@ -156,7 +157,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--bf16", action="store_true", help="bfloat16 autocast (CUDA)")
-    p.add_argument("--compile", action="store_true", help="torch.compile the model")
+    p.add_argument("--compile", action="store_true", help="compile the layers: about twice as fast after up to "
+                        "a minute of compiling; worth it beyond ~1,000 steps")
     # Loss terms / stages
     p.add_argument("--consistency-weight", type=float, default=0.0,
                    help=">0 enables stage-2 shortcut-consistency training (EMA teacher)")
@@ -279,8 +281,9 @@ def main() -> None:
         if is_main:
             print(f"resumed from {args.resume} at step {start_step}")
 
-    loss_module: torch.nn.Module = DiffusionLossModule(
-        torch.compile(model) if args.compile else model)
+    if args.compile:
+        model.compile_blocks()
+    loss_module: torch.nn.Module = DiffusionLossModule(model)
     if distributed:
         loss_module = DDP(loss_module, device_ids=[local_rank]
                           if torch.cuda.is_available() else None,
@@ -366,8 +369,9 @@ def main() -> None:
         # EMA update (teacher for consistency + usually the best sampler).
         with torch.no_grad():
             decay = args.ema_decay
-            for ema_param, param in zip(ema_model.parameters(), model.parameters()):
-                ema_param.mul_(decay).add_(param.detach(), alpha=1 - decay)
+            # All parameters in a few GPU operations rather than two for each.
+            torch._foreach_lerp_(list(ema_model.parameters()),
+                                 list(model.parameters()), 1 - decay)
             for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers()):
                 ema_buffer.copy_(buffer)
 
@@ -400,12 +404,15 @@ def main() -> None:
         stoi = {c: i for i, c in enumerate(chars)}
         prompt_ids = [stoi[c] for c in args.prompt]
         for name, sampler_model in [("model", model), ("ema", ema_model)]:
-            ids = generate(
-                sampler_model, prompt_ids,
-                max_new_tokens=args.sample_tokens,
-                steps_per_block=args.sample_steps,
-                temperature=0.9, seed=args.seed,
-            )
+            # Too short to be worth recompiling for the sampler's shapes.
+            with (torch.compiler.set_stance("force_eager") if args.compile
+                  else contextlib.nullcontext()):
+                ids = generate(
+                    sampler_model, prompt_ids,
+                    max_new_tokens=args.sample_tokens,
+                    steps_per_block=args.sample_steps,
+                    temperature=0.9, seed=args.seed,
+                )
             text = "".join(chars[i] if i < len(chars) else "�" for i in ids.tolist())
             print(f"\n--- sample ({name}, {args.sample_steps} steps/block) ---\n{text}")
 

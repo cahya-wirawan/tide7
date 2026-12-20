@@ -22,6 +22,9 @@ pytest tests/test_tide7.py::test_generate_blockwise                             
 python train.py --preset tiny --steps 300 --batch-size 8 --lr 3e-3 --prompt "the tide "
 python generate.py --checkpoint checkpoints/tide7.pt --prompt "the tide " --use-ema
 
+# Long GPU runs: add --compile (about 2x faster; up to ~90 s of compiling first)
+python train.py --preset mini --text-file corpus.txt --batch-size 64 --lr 1e-3 --bf16 --compile --steps 20000
+
 # Scan benchmark; also prints max error against the sequential reference
 python benchmarks/bench_scan.py [--device cuda]
 
@@ -49,6 +52,10 @@ Both use `t=0`, all positions revealed and confidence 1. A training example is `
 - `delta_scan_triton` (`"triton"`, `triton_scan.py`): CUDA only, power-of-two `head_dim`. Its backward pass recomputes through the chunked scan.
 
 Any change to the recurrence must be made in all three. The tests compare only sequential and chunked; Triton is compared only by the benchmark on CUDA.
+
+`run_delta_scan` turns autocast off, because autocast would run the scan's matmuls in half precision whatever the input dtype.
+
+**Training speed** is limited by launching thousands of small GPU operations per step, not by arithmetic, so prefer stacking tensors over handling them one by one. `--compile` calls `Tide7.compile_blocks`, which compiles each layer in place (only `time_mix` when there are routed experts, since routing branches on data).
 
 **Conventions**
 - `[MASK]` is id `vocab_size`: the embedding has `vocab_size + 1` rows, but the head emits `vocab_size` logits, so the mask is never predicted.

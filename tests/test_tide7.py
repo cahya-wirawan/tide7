@@ -359,6 +359,41 @@ def test_moe_trains_under_bf16_autocast():
                if p.grad is not None)
 
 
+def test_scan_ignores_autocast():
+    from tide7.model import run_delta_scan
+
+    inputs = _scan_inputs()
+    config = small_model().config
+    for mode in ("sequential", "chunked"):
+        config.scan_mode = mode
+        plain = run_delta_scan(config, *inputs)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            mixed = run_delta_scan(config, *inputs)
+        assert all(torch.equal(x, y) for x, y in zip(plain, mixed))
+
+
+def test_compiled_blocks_match():
+    # aot_eager traces forward and backward like the default backend, but skips
+    # its slow code generation.
+    x = torch.randint(0, 40, (4, 32))
+    for num_experts in (0, 4):
+        results = []
+        for compiled in (False, True):
+            torch.manual_seed(0)
+            model = small_model(num_experts=num_experts)
+            names = list(model.state_dict())
+            if compiled:
+                model.compile_blocks(backend="aot_eager")
+            assert list(model.state_dict()) == names
+            torch.manual_seed(1)
+            loss = diffusion_loss(model, x, context_len=16, self_cond_prob=1.0)
+            loss.total.backward()
+            results.append([loss.total] + [p.grad for p in model.parameters()
+                                           if p.grad is not None])
+        assert len(results[0]) == len(results[1])
+        assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(*results))
+
+
 def test_weight_decay_spares_memory_horizon():
     from train import param_groups
 

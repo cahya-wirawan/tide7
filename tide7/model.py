@@ -66,8 +66,9 @@ def neighbour_mix(x: torch.Tensor, mu: torch.Tensor) -> torch.Tensor:
     if x.shape[1] == 1:
         neighbours = x
     else:
-        prev = F.pad(x[:, :-1], (0, 0, 1, 0), mode="replicate")
-        nxt = F.pad(x[:, 1:], (0, 0, 0, 1), mode="replicate")
+        # cat rather than F.pad: torch.compile can fuse it.
+        prev = torch.cat([x[:, :1], x[:, :-1]], dim=1)
+        nxt = torch.cat([x[:, 1:], x[:, -1:]], dim=1)
         neighbours = 0.5 * (prev + nxt)
     mu = torch.sigmoid(mu)
     return mu[:, None, None] * x[None] + (1.0 - mu[:, None, None]) * neighbours[None]
@@ -185,12 +186,17 @@ def delta_scan_chunked(
     in_dtype = k.dtype
     work_dtype = torch.float32 if in_dtype in (torch.float16, torch.bfloat16) else in_dtype
 
-    def bh(x: torch.Tensor) -> torch.Tensor:  # (B,L,H,Dh) -> (B*H,L,Dh)
-        return x.permute(0, 2, 1, 3).reshape(B * H, L, Dh).to(work_dtype)
+    # One stacked tensor per step instead of separate ones: with short blocks
+    # the time goes into launching GPU operations, not into the arithmetic.
+    def heads_first(*xs: torch.Tensor) -> torch.Tensor:  # -> (len(xs), B*H, L, ...)
+        x = torch.stack([x.to(work_dtype) for x in xs]).transpose(2, 3)
+        return x.reshape(len(xs), B * H, L, *x.shape[4:])
 
-    k_, v_, r_, a_, alpha_ = bh(k), bh(v), bh(r), bh(a), bh(alpha)
-    write_ = write.permute(0, 2, 1).reshape(B * H, L).to(work_dtype)
-    erase_ = erase.permute(0, 2, 1).reshape(B * H, L).to(work_dtype)
+    k_, v_, r_, a_, alpha_ = heads_first(k, v, r, a, alpha).unbind(0)
+    write_, erase_ = heads_first(write, erase).unbind(0)
+    log_alpha = torch.log(alpha_.clamp_min(1e-6))
+    queries = torch.cat([a_, r_], dim=-1).view(B * H, L, 2, Dh)
+    keys = torch.cat([a_, k_], dim=-1).view(B * H, L, 2, Dh)
     if init_state is None:
         state = k.new_zeros(B * H, Dh, Dh, dtype=work_dtype)
     else:
@@ -200,44 +206,46 @@ def delta_scan_chunked(
     for start in range(0, L, chunk_size):
         end = min(start + chunk_size, L)
         C = end - start
-        kc, vc, rc, ac = k_[:, start:end], v_[:, start:end], r_[:, start:end], a_[:, start:end]
-        wc, ec = write_[:, start:end], erase_[:, start:end]
-        log_g = torch.cumsum(torch.log(alpha_[:, start:end].clamp_min(1e-6)), dim=1)
-        g = torch.exp(log_g)
-        # Interaction matrices inter[t, j] = sum_c left[t, c] * right[j, c]
-        # with decay ratio G_t/G_j folded in via midpoint rescaling.
-        ref = log_g[:, C // 2:C // 2 + 1, :]
-        left = torch.stack([ac * torch.exp(log_g - ref),
-                            rc * torch.exp(log_g - ref)])          # (2, BH, C, Dh)
-        right = torch.stack([ac * torch.exp(ref - log_g),
-                             kc * torch.exp(ref - log_g)])         # (2, BH, C, Dh)
-        inter = torch.einsum("pbtd,qbjd->pqbtj", left, right)
+        # Row order: all erase vectors, then all readouts (or writes).
+        q = queries[:, start:end].transpose(1, 2)                  # (BH, 2, C, Dh)
+        p = keys[:, start:end].transpose(1, 2)
+        wc, ec = write_[:, start:end, None], erase_[:, start:end, None]
+        wv = wc * v_[:, start:end]
+        log_g = torch.cumsum(log_alpha[:, start:end], dim=1)
+        # inter[t, j] = sum_c q[t, c] * p[j, c] * G_t[c] / G_j[c], with the
+        # decay ratio folded in via midpoint rescaling.
+        rel = (log_g - log_g[:, C // 2:C // 2 + 1])[:, None]
+        left = (q * torch.exp(rel)).reshape(B * H, 2 * C, Dh)
+        right = (p * torch.exp(-rel)).reshape(B * H, 2 * C, Dh)
+        inter = torch.matmul(left, right.transpose(1, 2)).view(B * H, 2, C, 2, C)
         # Entries with j > t hold growing ratios that can overflow to inf, so
         # drop them with tril; multiplying by a 0/1 mask would give inf * 0 = nan.
-        aa, ka = inter[0].tril(-1)                                 # j < t
-        ar, kr = inter[1].tril()                                   # j <= t
+        erase_rows = inter[:, 0].transpose(1, 2).tril(-1)          # j < t
+        read_rows = inter[:, 1].transpose(1, 2).tril()             # j <= t
+        aa, ka = erase_rows.unbind(1)
+        ar, kr = read_rows.unbind(1)
+        # What the incoming state alone contributes to each erase and readout.
+        from_state = torch.matmul(
+            (q * torch.exp(log_g)[:, None]).reshape(B * H, 2 * C, Dh),
+            state.transpose(1, 2))
 
-        # Solve (I + L) Y = RHS for the erase readouts Y.
-        rhs = torch.einsum("bvk,btk->btv", state, g * ac)
-        rhs = rhs + torch.matmul(ka * wc[:, None, :], vc)
-        system = (torch.eye(C, device=k.device, dtype=work_dtype)[None]
-                  + aa * ec[:, None, :])
-        y = torch.linalg.solve_triangular(system, rhs, upper=False)
+        # Solve (I + L) Y = RHS for the erase readouts Y.  The diagonal of
+        # ``aa`` is zero, so unitriangular=True supplies the identity.
+        y = torch.linalg.solve_triangular(
+            aa * ec.transpose(1, 2), from_state[:, :C] + torch.matmul(ka, wv),
+            upper=False, unitriangular=True)
 
-        out = torch.einsum("bvk,btk->btv", state, g * rc)
-        out = out - torch.matmul(ar * ec[:, None, :], y)
-        out = out + torch.matmul(kr * wc[:, None, :], vc)
-        outs.append(out)
+        # Each token adds two rank-1 terms to the state: -erase*y a^T + write*v k^T.
+        updates = torch.cat([-ec * y, wv], dim=1)                  # (BH, 2C, Dh)
+        outs.append(from_state[:, C:]
+                    + torch.matmul(torch.cat([ar, kr], dim=-1), updates))
 
         # Final state: decay S0 and every rank-1 update to the chunk end.
-        last_ratio = torch.exp(log_g[:, -1:, :] - log_g)           # G_last/G_j
-        state = state * g[:, -1][:, None, :]
-        state = state + torch.einsum("bjv,bjc->bvc", -ec[:, :, None] * y,
-                                     ac * last_ratio)
-        state = state + torch.einsum("bjv,bjc->bvc", wc[:, :, None] * vc,
-                                     kc * last_ratio)
+        last = log_g[:, -1:]
+        decayed = (p * torch.exp(last - log_g)[:, None]).reshape(B * H, 2 * C, Dh)
+        state = state * torch.exp(last) + torch.matmul(updates.transpose(1, 2), decayed)
 
-    out = torch.cat(outs, dim=1).reshape(B, H, L, Dh).permute(0, 2, 1, 3)
+    out = torch.cat(outs, dim=1).reshape(B, H, L, Dh).transpose(1, 2)
     return out.to(in_dtype), state.reshape(B, H, Dh, Dh).to(in_dtype)
 
 
@@ -247,16 +255,20 @@ def run_delta_scan(
     alpha: torch.Tensor, write: torch.Tensor, erase: torch.Tensor,
     init_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dispatch to the scan implementation selected by ``config.scan_mode``."""
-    if config.scan_mode == "sequential":
-        return delta_scan(k, v, r, a, alpha, write, erase, init_state)
-    if config.scan_mode == "triton":
-        from .triton_scan import delta_scan_triton
+    """Dispatch to the scan implementation selected by ``config.scan_mode``.
 
-        return delta_scan_triton(k, v, r, a, alpha, write, erase, init_state,
-                                 chunk_size=config.chunk_size)
-    return delta_scan_chunked(k, v, r, a, alpha, write, erase, init_state,
-                              chunk_size=config.chunk_size)
+    Autocast is off inside: it would run the scan's matmuls in half precision
+    whatever the inputs' dtype.
+    """
+    args = (k, v, r, a, alpha, write, erase, init_state)
+    with torch.autocast(device_type=k.device.type, enabled=False):
+        if config.scan_mode == "sequential":
+            return delta_scan(*args)
+        if config.scan_mode == "triton":
+            from .triton_scan import delta_scan_triton
+
+            return delta_scan_triton(*args, chunk_size=config.chunk_size)
+        return delta_scan_chunked(*args, chunk_size=config.chunk_size)
 
 
 # --------------------------------------------------------------------------- #
@@ -348,9 +360,15 @@ class BiDeltaTimeMix(nn.Module):
                 prefix_state if prefix_state is not None else empty,
                 suffix_state if suffix_state is not None else empty,
             ])
+
+        def both_directions(*ys: torch.Tensor) -> torch.Tensor:
+            # alpha's dtype: float32 even when autocast halves the rest.
+            y = torch.stack([y.to(alpha.dtype) for y in ys])
+            return torch.cat([y, y.flip(2)], dim=1)
+
         out, final_states = run_delta_scan(
-            cfg, *(torch.cat([y, y.flip(1)])
-                   for y in (k, v, r_heads, a, alpha, write, erase)), init_state)
+            cfg, *both_directions(k, v, r_heads, a, alpha),
+            *both_directions(write, erase), init_state)
         fwd, bwd = out[:B], out[B:].flip(1)
         final_state = final_states[:B]
 
@@ -494,6 +512,19 @@ class Tide7(nn.Module):
     @property
     def mask_id(self) -> int:
         return self.config.mask_id
+
+    def compile_blocks(self, **kwargs) -> None:
+        """Compile each layer in place (parameter names do not change); extra
+        arguments go to ``torch.compile``.
+
+        A step is thousands of tiny GPU operations and spends most of its time
+        launching them; compiling fuses them.  Layers share the compiled code,
+        so this starts faster than compiling the whole model, whose masked-
+        position indexing changes shape every step.
+        """
+        for block in self.blocks:
+            # Expert routing branches on the data, which cannot be compiled.
+            (block.time_mix if self.config.num_experts else block).compile(**kwargs)
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
