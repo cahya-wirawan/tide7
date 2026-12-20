@@ -356,16 +356,21 @@ class BiDeltaTimeMix(nn.Module):
 # --------------------------------------------------------------------------- #
 
 class _Expert(nn.Module):
-    """Gated squared-ReLU MLP (RWKV channel-mixing shape)."""
+    """Squared-ReLU MLP (RWKV channel-mixing shape), optionally gated.
 
-    def __init__(self, d: int, d_ff: int):
+    The shared expert is always gated.  Routed experts are not by default,
+    since the router probability already scales their output.
+    """
+
+    def __init__(self, d: int, d_ff: int, gated: bool = True):
         super().__init__()
         self.Wk = nn.Linear(d, d_ff, bias=False)
         self.Wv = nn.Linear(d_ff, d, bias=False)
-        self.Wr = nn.Linear(d, d, bias=False)
+        self.Wr = nn.Linear(d, d, bias=False) if gated else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.Wr(x)) * self.Wv(torch.relu(self.Wk(x)) ** 2)
+        out = self.Wv(torch.relu(self.Wk(x)) ** 2)
+        return out if self.Wr is None else torch.sigmoid(self.Wr(x)) * out
 
 
 class ChannelMixMoE(nn.Module):
@@ -376,7 +381,8 @@ class ChannelMixMoE(nn.Module):
         self.mu = nn.Parameter(torch.zeros(2, d))
         self.shared = _Expert(d, config.d_ff)
         self.experts = nn.ModuleList(
-            _Expert(d, config.expert_d_ff) for _ in range(config.num_experts)
+            _Expert(d, config.expert_d_ff, gated=config.expert_gated)
+            for _ in range(config.num_experts)
         )
         self.router = nn.Linear(d, config.num_experts, bias=False) if config.num_experts else None
 

@@ -260,6 +260,23 @@ def test_generate_blockwise():
     assert ids.max() < model.config.vocab_size
 
 
+def test_channel_mix_variants_and_old_configs():
+    slim = small_model(num_experts=2)
+    assert slim.config.d_ff == slim.config.expert_d_ff == 2 * slim.config.d_model
+    assert slim.blocks[0].channel_mix.shared.Wr is not None
+    assert all(e.Wr is None for e in slim.blocks[0].channel_mix.experts)
+
+    # A config saved before expert_gated existed rebuilds the gated model.
+    old = {**slim.config.__dict__, "d_ff": 256}
+    del old["expert_gated"]
+    classic = Tide7(Tide7Config.from_dict(old))
+    assert classic.config.d_ff == 256
+    assert all(e.Wr is not None for e in classic.blocks[0].channel_mix.experts)
+    assert slim.num_parameters() < classic.num_parameters()
+    # Current configs round-trip unchanged.
+    assert Tide7Config.from_dict(slim.config.__dict__) == slim.config
+
+
 def test_moe_aux_and_dense_mode():
     moe = small_model(num_experts=4)
     out = moe(torch.randint(0, 40, (2, 16)), t=torch.rand(2))

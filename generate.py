@@ -41,7 +41,7 @@ def main() -> None:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    config = Tide7Config(**checkpoint["config"])
+    config = Tide7Config.from_dict(checkpoint["config"])
     if args.scan_mode is not None:
         config.scan_mode = args.scan_mode
     model = Tide7(config).to(device)

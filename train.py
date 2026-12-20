@@ -124,6 +124,9 @@ def parse_args() -> argparse.Namespace:
                    default=None, help="delta-scan implementation (default: chunked)")
     p.add_argument("--chunk-size", type=int, default=None,
                    help="chunk-parallel scan chunk size (1-32, default 32)")
+    p.add_argument("--classic-channel-mix", action="store_true",
+                   help="wider channel mix: shared expert 4*d_model, gated "
+                        "routed experts (default: 2*d_model, ungated)")
     p.add_argument("--context-len", type=int, default=None,
                    help="clean context tokens per example (default: block_size)")
     # Optimisation
@@ -193,7 +196,23 @@ def main() -> None:
         vocab_size = len(chars)
 
     # ---- model -------------------------------------------------------------
-    config = preset(args.preset, vocab_size)
+    resume_checkpoint = None
+    if args.resume is not None:
+        # Resuming keeps the checkpoint's architecture; --preset is ignored.
+        if args.classic_channel_mix:
+            raise SystemExit("--classic-channel-mix cannot change a resumed model")
+        resume_checkpoint = torch.load(args.resume, map_location=device,
+                                       weights_only=False)
+        config = Tide7Config.from_dict(resume_checkpoint["config"])
+        if config.vocab_size != vocab_size or resume_checkpoint.get("chars") != chars:
+            raise SystemExit("the data's vocabulary differs from the checkpoint's; "
+                             "resume with the same text and --prompt characters "
+                             "(or the same --vocab-size)")
+    else:
+        config = preset(args.preset, vocab_size)
+        if args.classic_channel_mix:
+            config.d_ff = 4 * config.d_model
+            config.expert_gated = True
     if args.block_size is not None:
         config.block_size = args.block_size
     if args.scan_mode is not None:
@@ -234,8 +253,8 @@ def main() -> None:
         return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cosine)
 
     start_step = 0
-    if args.resume is not None:
-        checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
+    if resume_checkpoint is not None:
+        checkpoint = resume_checkpoint
         model.load_state_dict(checkpoint["model"])
         ema_model.load_state_dict(checkpoint.get("ema", checkpoint["model"]))
         if "optimiser" in checkpoint:
@@ -254,7 +273,8 @@ def main() -> None:
     train_data = TokenData(train_split, seq_len, seed=args.seed + 1000 * rank)
     tokens_per_step = args.batch_size * args.grad_accum * world_size * config.block_size
     if is_main:
-        print(f"device={device} world_size={world_size} preset={args.preset} "
+        print(f"device={device} world_size={world_size} "
+              f"preset={args.preset if args.resume is None else 'from checkpoint'} "
               f"vocab={vocab_size} params={model.num_parameters():,} "
               f"context={context_len} block={config.block_size} "
               f"supervised tokens/step={tokens_per_step:,} "

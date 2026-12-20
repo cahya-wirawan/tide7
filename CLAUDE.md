@@ -51,11 +51,13 @@ Any change to the recurrence must be made in all three. The tests compare only s
 - Zero-initialised layers (FiLM, `Wdecay2`, `self_cond_proj`, last confidence layer) are intentional.
 - Every `global_every`-th layer is "global"; it differs from local layers only in its decay initialisation.
 
+**Channel mix.** The default is "slim": shared and routed experts are `2 * d_model` wide and routed experts have no gate. `--classic-channel-mix` gives the wider original (`d_ff = 4 * d_model`, `expert_gated = True`).
+
 **Distributed training.** `diffusion_loss` runs the model several times per backward and reads its attributes, so DDP must wrap `DiffusionLossModule(model)`, never `Tide7` itself. `find_unused_parameters=True` is required because self-conditioning and routed experts may be unused in a step. To test `torchrun` without GPUs, set `CUDA_VISIBLE_DEVICES=` (uses gloo).
 
 **Validation.** `train.py` holds out the last `--val-fraction` (default 0.05) of the token stream and prints train and val eval losses, overall and per noise band. Two cases where the val loss is not a real held-out measure: the built-in corpus (one paragraph repeated 200 times), and resuming a checkpoint that was trained with a smaller `--val-fraction`.
 
-**Checkpoints** are dicts with `config`, `chars` (None for token data), `model`, `ema`, `optimiser`, `step`. `generate.py` rebuilds the model from the saved `config`. `train.py --resume` does not: it rebuilds from CLI flags, so pass the same preset and overrides. In char mode the vocabulary is derived from the text plus `--prompt`, so changing either can change the vocab size. On resume, `--steps` means additional steps and the LR schedule restarts.
+**Checkpoints** are dicts with `config`, `chars` (None for token data), `model`, `ema`, `optimiser`, `step`. `generate.py` and `train.py --resume` rebuild the model from the saved `config` (`--preset` is ignored on resume). Always load saved configs with `Tide7Config.from_dict`, which fills in fields that older checkpoints lack. In char mode the vocabulary is derived from the text plus `--prompt`; resuming with a different vocabulary is rejected. On resume, `--steps` means additional steps and the LR schedule restarts.
 
 ## Known issues
 

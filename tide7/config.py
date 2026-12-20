@@ -46,9 +46,11 @@ class Tide7Config:
     confidence_power: float = 1.0    # rho in write = revealed * conf^rho
 
     # Channel mixing / MoE.
-    d_ff: int | None = None          # defaults to 4 * d_model
+    # The "classic" mix is d_ff = 4 * d_model with expert_gated = True.
+    d_ff: int | None = None          # shared expert; defaults to 2 * d_model
     num_experts: int = 8             # routed experts (top-1); 0 = dense only
-    expert_d_ff: int | None = None   # defaults to d_ff // 2
+    expert_d_ff: int | None = None   # routed experts; defaults to 2 * d_model
+    expert_gated: bool = False       # give routed experts their own Wr gate
     moe_aux_weight: float = 0.01
 
     # Factorised vocabulary head: d_model -> head_rank -> vocab_size.
@@ -75,9 +77,9 @@ class Tide7Config:
                 f"({self.n_head} * {self.head_dim} = {self.n_head * self.head_dim})"
             )
         if self.d_ff is None:
-            self.d_ff = 4 * self.d_model
+            self.d_ff = 2 * self.d_model
         if self.expert_d_ff is None:
-            self.expert_d_ff = max(64, self.d_ff // 2)
+            self.expert_d_ff = 2 * self.d_model
         if self.scan_mode not in ("chunked", "sequential", "triton"):
             raise ValueError(f"unknown scan_mode {self.scan_mode!r}")
         if not 1 <= self.chunk_size <= 32:
@@ -95,9 +97,15 @@ class Tide7Config:
 
     @classmethod
     def from_json(cls, path: str | Path) -> "Tide7Config":
-        data = json.loads(Path(path).read_text())
+        return cls.from_dict(json.loads(Path(path).read_text()))
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Tide7Config":
+        """Build from a saved config (checkpoint or JSON).  Configs saved
+        before ``expert_gated`` existed always had gated routed experts."""
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        return cls(**{"expert_gated": True,
+                      **{k: v for k, v in data.items() if k in known}})
 
 
 def preset(name: str, vocab_size: int) -> Tide7Config:
