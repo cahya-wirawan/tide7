@@ -36,6 +36,10 @@ def main() -> None:
     parser.add_argument("--scan-mode", choices=["chunked", "sequential", "triton"],
                         default=None, help="override checkpoint scan implementation")
     parser.add_argument("--eos-id", type=int, default=None)
+    parser.add_argument("--context-len", type=int, default=None,
+                        help="context length the model was trained with; default: "
+                             "the checkpoint's, or its block size for checkpoints "
+                             "that do not record it. 0 keeps all text in the state")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -48,6 +52,10 @@ def main() -> None:
     model.load_state_dict(checkpoint["ema" if args.use_ema and "ema" in checkpoint
                                      else "model"])
     model.eval()
+    context_len = args.context_len
+    if context_len is None:
+        # train.py's default context length is the block size.
+        context_len = checkpoint.get("context_len", config.block_size)
 
     chars = checkpoint.get("chars")
     if args.prompt_ids:
@@ -65,7 +73,7 @@ def main() -> None:
         model, prompt_ids, max_new_tokens=args.max_new_tokens,
         steps_per_block=args.steps_per_block, temperature=args.temperature,
         top_p=args.top_p, confidence_threshold=args.confidence_threshold,
-        eos_id=args.eos_id, seed=args.seed,
+        eos_id=args.eos_id, seed=args.seed, context_len=context_len,
     )
     if chars is not None:
         print("".join(chars[i] if i < len(chars) else "�" for i in ids.tolist()))

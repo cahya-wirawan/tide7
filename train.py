@@ -145,7 +145,8 @@ def parse_args() -> argparse.Namespace:
                    help="wider channel mix: shared expert 4*d_model, gated "
                         "routed experts (default: 2*d_model, ungated)")
     p.add_argument("--context-len", type=int, default=None,
-                   help="clean context tokens per example (default: block_size)")
+                   help="clean context tokens per example (default: block_size, "
+                        "or the checkpoint's on --resume)")
     # Optimisation
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=16)
@@ -239,7 +240,9 @@ def main() -> None:
         if not 1 <= args.chunk_size <= 32:
             raise SystemExit("--chunk-size must be in [1, 32]")
         config.chunk_size = args.chunk_size
-    context_len = args.context_len if args.context_len is not None else config.block_size
+    context_len = args.context_len
+    if context_len is None:  # a resumed run keeps its context length
+        context_len = (resume_checkpoint or {}).get("context_len", config.block_size)
     seq_len = context_len + config.block_size
     try:
         train_split, val_split = split_data(data, args.val_fraction, seq_len)
@@ -311,6 +314,7 @@ def main() -> None:
             "ema": ema_model.state_dict(),
             "optimiser": optimiser.state_dict(),
             "step": step,
+            "context_len": context_len,
         }, args.out)
 
     def evaluate(split) -> tuple[float, dict[str, float]]:
@@ -412,6 +416,7 @@ def main() -> None:
                     max_new_tokens=args.sample_tokens,
                     steps_per_block=args.sample_steps,
                     temperature=0.9, seed=args.seed,
+                    context_len=context_len,
                 )
             text = "".join(chars[i] if i < len(chars) else "�" for i in ids.tolist())
             print(f"\n--- sample ({name}, {args.sample_steps} steps/block) ---\n{text}")

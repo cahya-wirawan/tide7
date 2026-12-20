@@ -42,7 +42,7 @@ No linter, formatter or package build is configured. Scripts import `tide7` from
 - `Tide7.encode_states` (`model.py`): no-grad, eval mode, used by `generate`.
 - `_prefix_states_with_grad` (`diffusion.py`): keeps gradients, used by `diffusion_loss`, so the context encoder trains with the denoiser.
 
-Both use `t=0`, all positions revealed and confidence 1. A training example is `context_len` clean tokens plus one target block; only the target is masked and supervised.
+Both use `t=0`, all positions revealed and confidence 1. Revealed tokens always have confidence 1 in training, so `generate` passes committed tokens as fully confident too. A training example is `context_len` clean tokens plus one target block; only the target is masked and supervised.
 
 **Noise/confidence-controlled memory** spans two places. `Tide7.forward` turns `revealed` and `confidence` into a `write_gate` and `uncertainty`; `BiDeltaTimeMix.decay_alpha` combines `uncertainty` and noise level `t` into the per-channel decay. `test_noise_adaptive_decay_direction` pins the signs: higher noise means a longer horizon, higher uncertainty a shorter one.
 
@@ -74,4 +74,4 @@ Any change to the recurrence must be made in all three. The tests compare only s
 ## Known issues
 
 - **The sampler does not use the confidence head.** The `diffusion.py` docstring says it does, but `generate` commits tokens by the softmax probability of the sampled token. The head is only trained, through the calibration loss.
-- **Total length is limited.** Prompt plus generated tokens cannot exceed `max_len`, because `pos` is an absolute position table; `generate` raises `ValueError` past it.
+- **Positions are only trained up to `context_len + block_size`**, because `pos` is an absolute table and training always puts the block at `[context_len, context_len + block_size)`. So `generate(context_len=...)` re-encodes the last `context_len` tokens before every block and keeps the block at those positions; `train.py` stores `context_len` in checkpoints and `generate.py` reads it, falling back to `block_size`. Without it, `generate` keeps everything in the state at absolute positions, which go untrained and must fit in `max_len`.

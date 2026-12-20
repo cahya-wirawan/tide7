@@ -324,6 +324,61 @@ def test_generate_blockwise():
     assert ids.max() < model.config.vocab_size
 
 
+def _record_forward_calls(model):
+    calls = []
+    forward = model.forward
+
+    def spy(x, **kwargs):
+        # Copies: the sampler updates some of these tensors in place later.
+        calls.append((x.clone(), {k: v.clone() if torch.is_tensor(v) else v
+                                  for k, v in kwargs.items()}))
+        return forward(x, **kwargs)
+
+    model.forward = spy
+    return calls
+
+
+def test_generate_passes_committed_tokens_as_certain():
+    # Training only ever shows revealed tokens with confidence 1.
+    model = small_model()
+    model.self_cond_proj.weight.data.normal_()  # as if trained with self-conditioning
+    calls = _record_forward_calls(model)
+    generate(model, prompt_ids=[1, 2, 3], max_new_tokens=32, steps_per_block=4,
+             temperature=0.0, seed=0)
+    denoising = [kw for _, kw in calls if not kw.get("return_states")]
+    assert len(denoising) == 8 and any(kw["revealed"].any() for kw in denoising)
+    for kw in denoising:
+        assert torch.equal(kw["confidence"], kw["revealed"].float())
+        if kw["self_cond_conf"] is not None:
+            assert (kw["self_cond_conf"][kw["revealed"]] == 1).all()
+
+
+def test_generate_keeps_trained_positions():
+    # Trained with 24 context tokens: every block must see the last 24 tokens
+    # at positions [0, 24) and sit at [24, 40), even far past max_len (256).
+    model = small_model()
+    calls = _record_forward_calls(model)
+    prompt = [1, 2, 3, 4, 5]
+    ids = generate(model, prompt_ids=prompt, max_new_tokens=300,
+                   steps_per_block=2, temperature=0.0, seed=0, context_len=24)
+    assert ids.shape == (305,) and ids[:5].tolist() == prompt
+    encoded = [(x, kw) for x, kw in calls if kw.get("return_states")]
+    assert len(encoded) == -(-300 // 16)
+    for block, (x, kw) in enumerate(encoded):
+        end = 5 + 16 * block
+        assert torch.equal(x[0], ids[max(0, end - 24):end])
+        assert kw["position_offset"] + x.shape[1] == 24
+        assert kw["prefix_states"] is None
+    assert all(kw["position_offset"] == 24 for x, kw in calls
+               if not kw.get("return_states"))
+    # Without context_len, everything stays in the state at absolute positions.
+    try:
+        generate(model, prompt_ids=prompt, max_new_tokens=300, steps_per_block=2)
+        raise AssertionError("absolute positions past max_len must be rejected")
+    except ValueError:
+        pass
+
+
 def test_channel_mix_variants_and_old_configs():
     slim = small_model(num_experts=2)
     assert slim.config.d_ff == slim.config.expert_d_ff == 2 * slim.config.d_model

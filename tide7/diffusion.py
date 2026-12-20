@@ -222,10 +222,24 @@ def generate(
     confidence_threshold: float = 0.9,
     eos_id: int | None = None,
     seed: int | None = None,
+    context_len: int | None = None,
 ) -> torch.Tensor:
     """Generate by blockwise masked diffusion.
 
-    The prompt is compressed into recurrent states once.  Each block starts
+    Pass ``context_len``, the context length the model was trained with, to
+    condition each block exactly as in training: the last ``context_len``
+    tokens are re-encoded before every block, the block always sits at
+    positions ``[context_len, context_len + block_size)``, and a shorter
+    prompt ends at ``context_len``.  Positions then stay inside the trained
+    range, however long the output; the position table is never trained
+    beyond it.  Older text is dropped, as it is in training.
+
+    Without ``context_len`` (or with 0) the prompt is compressed into
+    recurrent states once and each finished block is added to them, at
+    absolute positions, so prompt plus output must fit in ``max_len``.
+
+    Committed tokens are passed as fully confident, as revealed tokens are in
+    training; the model has never seen revealed tokens with lower confidence.  Each block starts
     as all-[MASK] and is denoised in at most ``steps_per_block`` parallel
     steps: at every step, tokens whose confidence exceeds
     ``confidence_threshold`` commit immediately (easy blocks finish early),
@@ -248,16 +262,26 @@ def generate(
     if prompt.numel() == 0:
         raise ValueError("prompt_ids must contain at least one token")
 
-    prefix_states = model.encode_states(prompt[None])
     generated: list[int] = []
-    offset = int(prompt.numel())
     block_size = model.config.block_size
+    if context_len:
+        if context_len + block_size > model.config.max_len:
+            raise ValueError(f"context_len + block_size exceeds max_len "
+                             f"({model.config.max_len})")
+        offset = context_len
+    else:
+        prefix_states = model.encode_states(prompt[None])
+        offset = int(prompt.numel())
 
     while len(generated) < max_new_tokens:
         block_len = min(block_size, max_new_tokens - len(generated))
+        if context_len:
+            window = torch.cat([prompt, torch.tensor(generated, dtype=torch.long,
+                                                     device=device)])[-context_len:]
+            prefix_states = model.encode_states(
+                window[None], position_offset=context_len - len(window))
         x = torch.full((1, block_len), model.mask_id, dtype=torch.long, device=device)
         committed = torch.zeros(block_len, dtype=torch.bool, device=device)
-        committed_conf = torch.zeros(block_len, device=device)
         self_cond_ids = self_cond_conf = None
 
         for step in range(steps_per_block):
@@ -272,7 +296,7 @@ def generate(
                 t=torch.tensor([t_now], device=device),
                 dt=torch.tensor([dt], device=device),
                 revealed=committed[None],
-                confidence=committed_conf[None],
+                confidence=committed[None].float(),
                 prefix_states=prefix_states,
                 logit_positions=active[None],
                 self_cond_ids=self_cond_ids,
@@ -305,11 +329,11 @@ def generate(
             commit_pos = active_idx[commit_local]
             x[0, commit_pos] = candidates[commit_local]
             committed[commit_pos] = True
-            committed_conf[commit_pos] = cand_conf[commit_local]
 
-            # Self-conditioning for the next step: current best guesses.
+            # Self-conditioning for the next step: current best guesses, with
+            # committed tokens at confidence 1 as in training.
             self_cond_ids = x.clone()
-            self_cond_conf = committed_conf[None].clone()
+            self_cond_conf = committed[None].float()
             remaining_local = order[n_commit:]
             if len(remaining_local):
                 rem_pos = active_idx[remaining_local]
@@ -317,11 +341,12 @@ def generate(
                 self_cond_conf[0, rem_pos] = cand_conf[remaining_local]
 
         block_ids = x[0]
-        # Compress the finished block into the recurrent state for the next.
-        prefix_states = model.encode_states(
-            block_ids[None], prefix_states=prefix_states, position_offset=offset
-        )
-        offset += block_len
+        if not context_len:
+            # Compress the finished block into the recurrent state for the next.
+            prefix_states = model.encode_states(
+                block_ids[None], prefix_states=prefix_states, position_offset=offset
+            )
+            offset += block_len
         for token in block_ids.tolist():
             generated.append(int(token))
             if eos_id is not None and token == eos_id:
