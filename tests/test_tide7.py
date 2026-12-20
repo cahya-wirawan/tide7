@@ -175,6 +175,41 @@ def test_masked_tokens_barely_write():
     assert (hidden_token - hidden_mask).norm() > 1e-3
 
 
+def test_bidirectional_scan_matches_two_scans():
+    """The doubled-batch scan equals separate forward and backward scans."""
+    from tide7 import model as model_module
+
+    mix = small_model().blocks[0].time_mix
+    captured = []
+    original = model_module.run_delta_scan
+
+    def spy(config, *args):
+        captured.append(args)
+        return original(config, *args)
+
+    x, t = torch.randn(3, 20, 64), torch.rand(3)
+    gate, uncertainty = torch.rand(3, 20), torch.rand(3, 20)
+    states = torch.randn(2, 3, 4, 16, 16) * 0.1
+    for prefix, suffix in ((None, None), (states[0], None), (None, states[1]),
+                           (states[0], states[1])):
+        captured.clear()
+        model_module.run_delta_scan = spy
+        try:
+            out, final = mix(x, t, gate, uncertainty, prefix, suffix)
+        finally:
+            model_module.run_delta_scan = original
+        (args,) = captured  # one scan for both directions
+        inputs = [y[:3] for y in args[:7]]
+        assert all(torch.equal(y[3:], y[:3].flip(1)) for y in args[:7])
+        fwd, expected_final = delta_scan(*inputs, prefix)
+        bwd, _ = delta_scan(*(y.flip(1) for y in inputs), suffix)
+        xr = model_module.neighbour_mix(x, mix.mu)[0]
+        g = torch.sigmoid(mix.Wgate(xr)).view(3, 20, 4, 16)
+        expected = mix.Wo((g * fwd + (1 - g) * bwd.flip(1)).reshape(3, 20, 64))
+        assert torch.allclose(out, expected, atol=1e-5)
+        assert torch.allclose(final, expected_final, atol=1e-5)
+
+
 def test_bidirectional_context():
     model = small_model().eval()
     x = torch.full((1, 12), model.mask_id)

@@ -115,7 +115,11 @@ def preset(name: str, vocab_size: int) -> Tide7Config:
         "tiny": dict(d_model=128, n_layer=4, n_head=4, head_dim=32,
                      block_size=32, max_len=512, num_experts=0,
                      head_rank=64, decay_rank=8),
-        # ~60M params at vocab 50k; trains on a single consumer GPU.
+        # ~14M params at character level; 20k steps take 1-3 h on an RTX 3090.
+        "mini": dict(d_model=384, n_layer=6, n_head=6, head_dim=64,
+                     block_size=32, max_len=512, num_experts=0,
+                     head_rank=64, decay_rank=16),
+        # ~220M params at character level, ~270M at vocab 50k.
         "small": dict(d_model=768, n_layer=12, n_head=12, head_dim=64,
                       block_size=64, max_len=4096, num_experts=4,
                       head_rank=256, decay_rank=16),

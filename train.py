@@ -134,7 +134,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-fraction", type=float, default=0.05,
                    help="held out from the end of the data for eval (0 disables)")
     # Model
-    p.add_argument("--preset", choices=["tiny", "small", "base", "large"], default="tiny")
+    p.add_argument("--preset", choices=["tiny", "mini", "small", "base", "large"], default="tiny")
     p.add_argument("--block-size", type=int, default=None, help="override preset block size")
     p.add_argument("--scan-mode", choices=["chunked", "sequential", "triton"],
                    default=None, help="delta-scan implementation (default: chunked)")
