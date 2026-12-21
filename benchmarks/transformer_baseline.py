@@ -218,7 +218,9 @@ def compare(argv: list[str]) -> None:
         ids = torch.tensor([[stoi[c] for c in text[s:s + size]]
                             for s in starts.tolist()], device=device)
         context, block = ids[:, longest - n:longest], ids[:, longest:]
-        losses = passage_losses(model, context, block)
+        # Up to 256 passages of 256 context characters per batch; fewer when longer.
+        batch = max(16, 2 ** 16 // max(n, 256))
+        losses = passage_losses(model, context, block, batch)
         first = losses if first is None else first
         print(f"{path} (context {n}, {model.num_parameters():,} params)")
         print("              " + " ".join(f"{x:.3f}" for x in losses.mean(0).tolist())
@@ -227,7 +229,7 @@ def compare(argv: list[str]) -> None:
             # Keep the recent text; take everything older from another passage.
             swapped = context.clone()
             swapped[:, :-args.recent] = swapped[:, :-args.recent].roll(1, 0)
-            harm = (passage_losses(model, swapped, block) - losses).mean(1)
+            harm = (passage_losses(model, swapped, block, batch) - losses).mean(1)
             print(f"              harm from wrong older text {error(harm)}", flush=True)
 
 

@@ -28,7 +28,8 @@ Multi-GPU (DDP):
 Each training example is ``context_len`` clean context tokens followed by
 one ``block_size`` target block.  The context is compressed into recurrent
 states and only the target block is masked and supervised, exactly matching
-blockwise generation.
+blockwise generation.  With ``--all-blocks`` every block of the example is a
+target, each after the clean text before it.
 """
 
 from __future__ import annotations
@@ -152,6 +153,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--context-len", type=int, default=None,
                    help="clean context tokens per example (default: block_size, "
                         "or the checkpoint's on --resume)")
+    p.add_argument("--all-blocks", action="store_true",
+                   help="train on every block of each example, each after the clean text "
+                        "before it, instead of only the last; needs --block-local-context "
+                        "and --no-absolute-positions (evaluation still scores the last block)")
     # Optimisation
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=16)
@@ -251,6 +256,10 @@ def main() -> None:
     if context_len is None:  # a resumed run keeps its context length
         context_len = (resume_checkpoint or {}).get("context_len", config.block_size)
     seq_len = context_len + config.block_size
+    if args.all_blocks and (not config.block_local_context or config.absolute_positions
+                            or context_len % config.block_size):
+        raise SystemExit("--all-blocks needs a model with block-local context and no "
+                         "absolute positions, and a context length that is whole blocks")
     try:
         train_split, val_split = split_data(data, args.val_fraction, seq_len)
     except ValueError as exc:
@@ -300,7 +309,8 @@ def main() -> None:
                           find_unused_parameters=True)
 
     train_data = TokenData(train_split, seq_len, seed=args.seed + 1000 * rank)
-    tokens_per_step = args.batch_size * args.grad_accum * world_size * config.block_size
+    tokens_per_step = (args.batch_size * args.grad_accum * world_size
+                       * (seq_len if args.all_blocks else config.block_size))
     if is_main:
         print(f"device={device} world_size={world_size} "
               f"preset={args.preset if args.resume is None else 'from checkpoint'} "
@@ -368,6 +378,7 @@ def main() -> None:
                     consistency_weight=args.consistency_weight,
                     calibration_weight=args.calibration_weight,
                     self_cond_prob=args.self_cond_prob,
+                    all_blocks=args.all_blocks,
                 )
             (loss.total / args.grad_accum).backward()
             running["total"] += loss.total.item() / args.grad_accum

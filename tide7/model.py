@@ -398,12 +398,19 @@ class BiDeltaTimeMix(nn.Module):
         suffix_state: torch.Tensor | None = None,
         bounds: tuple[int, ...] = (),
         segments: tuple[torch.Tensor, torch.Tensor] | None = None,
+        chain: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``bounds`` split the sequence into segments (masks in ``segments``):
         the forward direction runs through all of them, while the backward
         direction and the token shift stay inside each one.  Clean context
         followed by a block is split at least where the block starts, so the
-        block is read by the context's forward state but never read back."""
+        block is read by the context's forward state but never read back.
+
+        With ``chain`` = n, the rows are n consecutive segments of each
+        sequence, (B / n sequences) * n: everything stays inside a row except
+        the forward state, which runs from each row into the next, as if the
+        sequence were one row split by ``bounds`` (see :meth:`_chained`).  The
+        returned state is then each row's incoming forward state."""
         cfg = self.config
         B, L, _ = x.shape
         H, Dh = cfg.n_head, cfg.head_dim
@@ -420,6 +427,14 @@ class BiDeltaTimeMix(nn.Module):
         alpha = self.decay_alpha(x, t, uncertainty)
         erase = torch.sigmoid(self.Werase(xr))                       # (B, L, H)
         write = write_gate[:, :, None] * torch.sigmoid(self.Wwrite(xr))
+
+        if chain:
+            if prefix_state is not None or suffix_state is not None or bounds:
+                raise ValueError("chain cannot be combined with states or bounds")
+            fwd, bwd, final_state = self._chained(chain, k, v, r_heads, a, alpha, write, erase)
+            gate = torch.sigmoid(self.Wgate(xr)).view(B, L, H, Dh)
+            fused = (gate * fwd + (1.0 - gate) * bwd).reshape(B, L, cfg.d_model)
+            return self.Wo(fused), final_state
 
         # Both directions run as one scan over a doubled batch: same maths, but
         # about 40% fewer GPU operations, whose launch cost limits small batches.
@@ -454,6 +469,46 @@ class BiDeltaTimeMix(nn.Module):
         gate = torch.sigmoid(self.Wgate(xr)).view(B, L, H, Dh)
         fused = (gate * fwd + (1.0 - gate) * bwd).reshape(B, L, cfg.d_model)
         return self.Wo(fused), final_state
+
+    def _chained(self, n, k, v, r, a, alpha, write, erase):
+        """Both directions for ``chain`` rows; returns (fwd, bwd, incoming states).
+
+        The forward state is linear in where it starts: a row started from S
+        ends at S A + E and reads out o0_t + S u_t, where E and o0 come from
+        scanning the row from zero, and A and u from scanning it from the
+        identity with nothing written.  One scan of every row three times
+        (from zero, from the identity, reversed for the backward direction)
+        and n small products per layer then give each row's incoming state,
+        exactly as a scan through the whole sequence would.
+        """
+        R, L, H, Dh = k.shape
+        if R % n:
+            raise ValueError(f"{R} rows do not split into chains of {n}")
+        dtype = alpha.dtype
+
+        def three(y, fwd_identity=None):
+            middle = y if fwd_identity is None else fwd_identity
+            return torch.cat([y, middle, y.flip(1)]).to(dtype)
+
+        zeros = k.new_zeros(R, H, Dh, Dh, dtype=dtype)
+        identity = torch.eye(Dh, dtype=dtype, device=k.device).expand(R, H, Dh, Dh)
+        out, ends = run_delta_scan(
+            self.config, three(k), three(v), three(r), three(a), three(alpha),
+            three(write, torch.zeros_like(write)), three(erase),
+            torch.cat([zeros, identity, zeros]))
+        from_zero, from_identity, bwd = out.split(R)
+        offsets, transitions = ends[:R], ends[R:2 * R]
+        with torch.autocast(device_type=k.device.type, enabled=False):
+            offsets = offsets.view(R // n, n, H, Dh, Dh)
+            transitions = transitions.view(R // n, n, H, Dh, Dh)
+            state = zeros[: R // n]
+            incoming = []
+            for i in range(n):
+                incoming.append(state)
+                state = torch.matmul(state, transitions[:, i]) + offsets[:, i]
+            incoming = torch.stack(incoming, 1).view(R, H, Dh, Dh)
+            fwd = from_zero + torch.einsum("rhvk,rlhk->rlhv", incoming, from_identity)
+        return fwd, bwd.flip(1), incoming
 
 
 # --------------------------------------------------------------------------- #
@@ -545,7 +600,7 @@ class TideBlock(nn.Module):
 
     def forward(self, x, t, t_emb, write_gate, uncertainty,
                 prefix_state=None, suffix_state=None,
-                context_len=0, context_t_emb=None, bounds=(), segments=None):
+                context_len=0, context_t_emb=None, bounds=(), segments=None, chain=0):
         """With ``context_len``, the first positions are clean context and are
         conditioned on ``context_t_emb`` instead of ``t_emb``.  ``bounds`` and
         ``segments``: see BiDeltaTimeMix."""
@@ -560,7 +615,7 @@ class TideBlock(nn.Module):
         else:
             h = h * (1.0 + scale[:, None]) + shift[:, None]
         mixed, final_state = self.time_mix(
-            h, t, write_gate, uncertainty, prefix_state, suffix_state, bounds, segments
+            h, t, write_gate, uncertainty, prefix_state, suffix_state, bounds, segments, chain
         )
         x = x + self.drop(mixed)
         channel_out, aux = self.channel_mix(self.ln2(x), context_len, segments)
@@ -659,6 +714,7 @@ class Tide7(nn.Module):
         self_cond_conf: torch.Tensor | None = None,
         position_offset: int = 0,
         context: torch.Tensor | None = None,      # (B, C) clean ids
+        chain: int = 0,
     ) -> ModelOutput:
         """Denoise ``x_t``.  Earlier text comes either as ``prefix_states`` from
         :meth:`encode_states`, or as ``context`` ids, read in the same pass:
@@ -671,12 +727,18 @@ class Tide7(nn.Module):
         block-sized segments aligned to its end: each segment's backward
         direction and token shift stay inside it.  Generation that adds each
         finished block to the states then computes exactly what training did,
-        so the states can be carried forward instead of re-encoding."""
+        so the states can be carried forward instead of re-encoding.
+
+        ``chain`` (see BiDeltaTimeMix): the rows of ``x_t`` are consecutive
+        blocks of longer sequences, and ``states`` are the forward states
+        coming into each row; :meth:`block_states` uses it."""
         cfg = self.config
         B, L = x_t.shape
         C = 0 if context is None else context.shape[1]
         if C and (prefix_states or suffix_states or return_states):
             raise ValueError("context cannot be combined with states")
+        if chain and (C or prefix_states or suffix_states or self.pos is not None):
+            raise ValueError("chain needs a model without positions, and no context or states")
         if self.pos is not None and position_offset + C + L > cfg.max_len:
             raise ValueError(
                 f"position_offset + length ({position_offset + C + L}) exceeds "
@@ -728,7 +790,7 @@ class Tide7(nn.Module):
                 prefix_state=prefix_states[i] if prefix_states else None,
                 suffix_state=suffix_states[i] if suffix_states else None,
                 context_len=C, context_t_emb=context_t_emb,
-                bounds=bounds, segments=segments,
+                bounds=bounds, segments=segments, chain=chain,
             )
             aux_total = aux_total + aux
             if return_states:
@@ -756,6 +818,29 @@ class Tide7(nn.Module):
         if key not in self._segment_cache:
             self._segment_cache[key] = segment_ends(length, bounds, device)
         return self._segment_cache[key]
+
+    def block_states(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Per-layer forward states coming into every block of the clean
+        sequences ``x`` (B, n * block_size), as (B * n, n_head, head_dim,
+        head_dim), block-major within each sequence; zero before the first.
+        Keeps gradients.  This is what :meth:`encode_states` gives for each
+        prefix of whole blocks, from one pass over ``x``."""
+        cfg = self.config
+        B, N = x.shape
+        if not cfg.block_local_context or N % cfg.block_size:
+            raise ValueError("block_states needs block-local context and whole blocks")
+        n = N // cfg.block_size
+        rows = x.reshape(B * n, cfg.block_size)
+        out = self.forward(
+            rows,
+            t=torch.zeros(B * n, device=x.device),
+            revealed=torch.ones_like(rows, dtype=torch.bool),
+            confidence=torch.ones_like(rows, dtype=torch.float32),
+            return_states=True,
+            logit_positions=torch.zeros_like(rows, dtype=torch.bool),
+            chain=n,
+        )
+        return out.states
 
     @torch.no_grad()
     def encode_states(

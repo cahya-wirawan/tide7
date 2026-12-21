@@ -348,6 +348,14 @@ def _grads(model):
     return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
 
+def _assert_same_grads(g1, g2, tol, label=""):
+    """Each gradient's largest difference within ``tol`` of its largest entry."""
+    assert g1.keys() == g2.keys()
+    for name in g1:
+        scale = g2[name].abs().max().item()
+        assert (g1[name] - g2[name]).abs().max().item() <= tol * scale + 1e-30, (label, name)
+
+
 def test_single_pass_matches_two_passes():
     """Context and block in one pass (forward(context=...)) give the same
     outputs and gradients as encoding the context first, to float64 rounding.
@@ -423,6 +431,70 @@ def test_block_local_states_carry():
             states = model.encode_states(context[:, start:start + 16], prefix_states=states)
         same = all(torch.allclose(a, b, atol=1e-12) for a, b in zip(whole, states))
         assert same == local
+
+
+def test_block_states_match_prefix_encoding():
+    """block_states, from one pass, gives the state coming into every block
+    that encoding each prefix of whole blocks gives, with the same gradients.
+    It fails if the chained rows are linked wrongly (transition, offset or
+    readout of the incoming state)."""
+    from tide7.diffusion import _prefix_states_with_grad
+
+    for scan_mode, num_experts in (("sequential", 0), ("chunked", 0), ("chunked", 2)):
+        model = _nonzero_model(scan_mode, num_experts, torch.float64,
+                               block_local_context=True, absolute_positions=False)
+        x = torch.randint(0, 40, (2, 64))   # 4 blocks of 16
+        weights = [torch.randn(2, 4, 4, 16, 16, dtype=torch.float64) for _ in model.blocks]
+        results = []
+        for chained in (True, False):
+            model.zero_grad()
+            if chained:
+                states = [s.view(2, 4, 4, 16, 16) for s in model.block_states(x)]
+            else:
+                per_block = [_prefix_states_with_grad(model, x[:, :16 * j]) for j in range(1, 4)]
+                states = [torch.stack([torch.zeros(2, 4, 16, 16, dtype=torch.float64),
+                                       *(p[i] for p in per_block)], 1)
+                          for i in range(len(model.blocks))]
+            sum((s * w).sum() for s, w in zip(states, weights)).backward()
+            results.append((states, _grads(model)))
+        (s1, g1), (s2, g2) = results
+        assert all(torch.allclose(a, b, atol=1e-11) for a, b in zip(s1, s2)), scan_mode
+        assert s1[0][:, 0].abs().max() == 0 and s1[-1][:, 3].abs().max() > 0.01
+        # The router's softmax runs in float32, so with experts the gradients
+        # agree only to float32 rounding (the states still to float64).
+        _assert_same_grads(g1, g2, 1e-6 if num_experts else 1e-12, (scan_mode, num_experts))
+
+
+def test_all_blocks_loss_matches_each_block_as_target():
+    """diffusion_loss(all_blocks=True) equals denoising each block separately
+    after its clean prefix (fully masked, same dt), in value and gradients.
+    The loss takes cross-entropy in float32, hence float32 tolerances; the
+    states are checked in float64 by test_block_states_match_prefix_encoding."""
+    from tide7.diffusion import _prefix_states_with_grad
+
+    model = _nonzero_model("chunked", 0, torch.float64, block_local_context=True,
+                           absolute_positions=False)
+    x0 = torch.randint(0, 40, (2, 48))   # 3 blocks of 16
+    t = torch.ones(6, dtype=torch.float64)   # every token masked
+    torch.manual_seed(5)
+    loss = diffusion_loss(model, x0, all_blocks=True, t=t, calibration_weight=0.0)
+    loss.diffusion.backward()
+    g_all = _grads(model)
+    torch.manual_seed(5)
+    dt = (1.0 / 2.0 ** torch.randint(0, 4, (6,)).double()).view(2, 3)
+
+    model.zero_grad()
+    per_block = []
+    for j in range(3):
+        target = x0[:, 16 * j:16 * (j + 1)]
+        out = model(torch.full_like(target, model.mask_id), t=torch.ones(2, dtype=torch.float64),
+                    dt=dt[:, j], prefix_states=_prefix_states_with_grad(model, x0[:, :16 * j])
+                    if j else None)
+        per_block.append(F.cross_entropy(out.logits.reshape(-1, 40), target.reshape(-1)))
+    reference = torch.stack(per_block).mean()
+    reference.backward()
+    assert torch.allclose(loss.diffusion, reference, rtol=1e-6, atol=0)
+    _assert_same_grads(g_all, _grads(model), 1e-6)
 
 
 def test_no_positions_has_no_length_limit():

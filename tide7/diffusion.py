@@ -73,6 +73,7 @@ def diffusion_loss(
     self_cond_prob: float = 0.0,
     t: torch.Tensor | None = None,
     single_pass: bool = True,
+    all_blocks: bool = False,
 ) -> LossOutput:
     """Compute the full TIDE-7 training loss for a batch of clean sequences.
 
@@ -87,13 +88,27 @@ def diffusion_loss(
     first: the same loss and gradients, with half as many layer calls.  The
     consistency loss needs the context states for its teacher, so it keeps
     the two passes.
+
+    With ``all_blocks``, every block of ``x0`` is a target (``context_len``
+    is ignored), each conditioned on the clean text before it: one clean pass
+    (:meth:`Tide7.block_states`) gives the state coming into every block, and
+    the blocks are then denoised as rows of their own, with their own noise
+    levels (``t`` is then one per block).  Each block gets exactly the loss it
+    would get as the target after ``context_len`` = its start, so a sequence
+    of n blocks gives n targets for about twice the work of one.  Needs a
+    model with block-local context and without positions.
     """
     device = x0.device
     B = x0.shape[0]
+    prefix_states = None
+    if all_blocks:
+        prefix_states = model.block_states(x0)
+        x0 = x0.reshape(-1, model.config.block_size)
+        B, context_len = x0.shape[0], 0
     single_pass = (single_pass and context_len > 0
                    and getattr(model, "accepts_context", False)
                    and not (consistency_weight > 0 and ema_model is not None))
-    context = prefix_states = None
+    context = None
     if context_len > 0:
         context, target = x0[:, :context_len], x0[:, context_len:]
         if not single_pass:
