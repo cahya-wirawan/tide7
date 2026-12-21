@@ -70,6 +70,14 @@ class Tide7Config:
     #                only, needs fla-core; fastest from a few hundred tokens,
     #                accurate to ~1e-3 (TF32).  Ignores chunk_size.
     scan_mode: str = "chunked"
+
+    # Absolute position table (max_len entries).  Without it the scan alone
+    # orders the tokens and there is no length limit.
+    absolute_positions: bool = True
+    # Encode clean context in block-sized segments whose backward direction
+    # and token shift stay inside them, as when generation carries the state
+    # from block to block; see Tide7.forward.
+    block_local_context: bool = False
     chunk_size: int = 32  # tokens per chunk; capped at 32 for numerical
                           # stability under strong decay (see model.py)
 

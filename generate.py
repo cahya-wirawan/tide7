@@ -39,7 +39,8 @@ def main() -> None:
     parser.add_argument("--context-len", type=int, default=None,
                         help="context length the model was trained with; default: "
                              "the checkpoint's, or its block size for checkpoints "
-                             "that do not record it. 0 keeps all text in the state")
+                             "that do not record it, or 0 for models that can carry "
+                             "their state. 0 keeps all text in the state")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -54,8 +55,11 @@ def main() -> None:
     model.eval()
     context_len = args.context_len
     if context_len is None:
-        # train.py's default context length is the block size.
-        context_len = checkpoint.get("context_len", config.block_size)
+        if config.block_local_context and not config.absolute_positions:
+            context_len = 0  # carry the state: exact, and no length limit
+        else:
+            # train.py's default context length is the block size.
+            context_len = checkpoint.get("context_len", config.block_size)
 
     chars = checkpoint.get("chars")
     if args.prompt_ids:

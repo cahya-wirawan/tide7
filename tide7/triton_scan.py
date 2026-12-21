@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import torch
 
-from .model import delta_scan_chunked, row_mask
+from .model import delta_scan_chunked, reset_positions, row_mask
 
 try:
     import triton
@@ -39,8 +39,8 @@ if _HAS_TRITON:
     @triton.jit
     def _delta_scan_kernel(
         k_ptr, v_ptr, r_ptr, a_ptr, alpha_ptr, write_ptr, erase_ptr,
-        init_ptr, out_ptr, final_ptr, keep_ptr,
-        L, H, reset_at,
+        init_ptr, out_ptr, final_ptr, keep_ptr, flags_ptr,
+        L, H,
         DH: tl.constexpr,
     ):
         pid = tl.program_id(0)          # one program per (batch, head)
@@ -52,10 +52,11 @@ if _HAS_TRITON:
 
         state_base = pid * DH * DH
         state = tl.load(init_ptr + state_base + rows * DH + cols).to(tl.float32)
-        keep = tl.load(keep_ptr + b)  # 0 where this row restarts at reset_at
+        keep = tl.load(keep_ptr + b)  # 0 where this row restarts at the flagged positions
 
         for t in range(L):
-            state = state * tl.where(t == reset_at, keep, 1.0)
+            flag = tl.load(flags_ptr + t)
+            state = state * (1.0 - flag * (1.0 - keep))
             vec_base = ((b * L + t) * H + h) * DH
             gate_base = (b * L + t) * H + h
             k = tl.load(k_ptr + vec_base + offs).to(tl.float32)
@@ -90,13 +91,16 @@ class _TritonDeltaScan(torch.autograd.Function):
                 else k.new_zeros(B, H, Dh, Dh))
         out = torch.empty_like(k_c)
         final = torch.empty_like(init)
-        if reset_at is None:
-            keep = k.new_ones(B, dtype=torch.float32)
-        else:
+        flags = torch.zeros(L, dtype=torch.float32, device=k.device)
+        resets = reset_positions(reset_at, L)
+        if resets:
+            flags[list(resets)] = 1.0
             keep = (~row_mask(reset_rows, B, k.device)).to(torch.float32).contiguous()
+        else:
+            keep = k.new_ones(B, dtype=torch.float32)
         _delta_scan_kernel[(B * H,)](
             k_c, v_c, r_c, a_c, alpha_c, write_c, erase_c,
-            init, out, final, keep, L, H, -1 if reset_at is None else reset_at, DH=Dh,
+            init, out, final, keep, flags, L, H, DH=Dh,
         )
         ctx.save_for_backward(k, v, r, a, alpha, write, erase,
                               init_state if init_state is not None
@@ -129,7 +133,7 @@ class _TritonDeltaScan(torch.autograd.Function):
 
 def delta_scan_triton(k, v, r, a, alpha, write, erase,
                       init_state=None, chunk_size: int = 32,
-                      reset_at: int | None = None, reset_rows=None):
+                      reset_at: int | tuple[int, ...] | None = None, reset_rows=None):
     """Fused Triton delta scan.  Raises with guidance if unavailable."""
     if not _HAS_TRITON:
         raise RuntimeError(

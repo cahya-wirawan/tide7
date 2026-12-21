@@ -31,23 +31,26 @@ import warnings
 
 import torch
 
+from .model import reset_positions, row_mask
+
 # fla warns on every float32 call; float32 is chosen deliberately (see above).
 warnings.filterwarnings("ignore", message="ChunkDeltaRuleFunction does not support float32")
 
 _segments: dict = {}
 
 
-def _segment_layout(N: int, L: int, reset_at: int, rows: tuple[bool, ...], device):
-    """Sequence boundaries when the selected rows restart at ``reset_at``,
-    with the index of each row's first and last sequence.  Cached: building
-    them copies to the GPU, which would stall the queued work every call."""
-    key = (N, L, reset_at, rows, device)
+def _segment_layout(N: int, L: int, resets: tuple[int, ...], rows: tuple[bool, ...], device):
+    """Sequence boundaries when the selected rows restart at each of
+    ``resets`` (all inside (0, L)), with the index of each row's first and
+    last sequence.  Cached: building them copies to the GPU, which would
+    stall the queued work every call."""
+    key = (N, L, resets, rows, device)
     if key not in _segments:
         bounds, first, last = [0], [], []
         for i in range(N):
             first.append(len(bounds) - 1)
             if rows[i]:
-                bounds.append(i * L + reset_at)
+                bounds.extend(i * L + p for p in resets)
             bounds.append((i + 1) * L)
             last.append(len(bounds) - 2)
         cu_cpu = torch.tensor(bounds)
@@ -64,12 +67,13 @@ def _chunk_rwkv7(xs, init, reset_at, reset_rows):
         raise RuntimeError("scan_mode='fla' needs flash-linear-attention: "
                            "pip install fla-core") from exc
     N, L, H, Dh = xs[0].shape
-    split = reset_at is not None and 0 < reset_at < L
+    resets = tuple(p for p in reset_positions(reset_at, L) if p > 0)
+    split = bool(resets)
     cu = cu_cpu = None
     if split:
         rows = torch.zeros(N, dtype=torch.bool)
         rows[reset_rows if isinstance(reset_rows, slice) else reset_rows.cpu()] = True
-        cu, cu_cpu, first, last = _segment_layout(N, L, reset_at, tuple(rows.tolist()), xs[0].device)
+        cu, cu_cpu, first, last = _segment_layout(N, L, resets, tuple(rows.tolist()), xs[0].device)
         xs = [x.reshape(1, N * L, H, Dh) for x in xs]
         if init is not None:
             init = init.new_zeros(len(cu_cpu) - 1, H, Dh, Dh).index_copy(0, first, init)
@@ -84,7 +88,7 @@ def delta_scan_fla(
     k: torch.Tensor, v: torch.Tensor, r: torch.Tensor, a: torch.Tensor,
     alpha: torch.Tensor, write: torch.Tensor, erase: torch.Tensor,
     init_state: torch.Tensor | None = None,
-    reset_at: int | None = None,
+    reset_at: int | tuple[int, ...] | None = None,
     reset_rows: torch.Tensor | slice | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Same arguments and results as :func:`tide7.model.delta_scan`.
@@ -100,9 +104,7 @@ def delta_scan_fla(
     write, erase = f32(write)[..., None], f32(erase)[..., None]
     xs = [r, torch.log(alpha), k, write * v, alpha * a, -erase * a]
     init = None if init_state is None else f32(init_state).transpose(-1, -2)
-    if reset_at == 0 and init is not None:
-        from .model import row_mask
-
+    if init is not None and reset_at is not None and 0 in reset_positions(reset_at, k.shape[1]):
         init = init * (~row_mask(reset_rows, N, k.device)).to(init.dtype)[:, None, None, None]
     out, state = _chunk_rwkv7(xs, init, reset_at, reset_rows)
     return out.to(in_dtype), state.transpose(-1, -2).to(in_dtype)

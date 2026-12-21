@@ -85,7 +85,7 @@ class TransformerDenoiser(Tide7):
         super().__init__(config)
         # Match TIDE-7's size; its position table is replaced by rotary encoding.
         target = (sum(p.numel() for p in self.blocks.parameters())
-                  + self.pos.weight.numel()) / config.n_layer
+                  + (self.pos.weight.numel() if self.pos is not None else 0)) / config.n_layer
         del self.pos
         d = config.d_model
         # Everything but the MLP: 4d^2 attention, FiLM, two norms.

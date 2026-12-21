@@ -141,6 +141,11 @@ def parse_args() -> argparse.Namespace:
                    default=None, help="delta-scan implementation (default: chunked)")
     p.add_argument("--chunk-size", type=int, default=None,
                    help="chunk-parallel scan chunk size (1-32, default 32)")
+    p.add_argument("--no-absolute-positions", action="store_true",
+                   help="drop the position table: the scan alone orders tokens (new models only)")
+    p.add_argument("--block-local-context", action="store_true",
+                   help="encode context in block-sized segments, so that generation can "
+                        "carry the state forward exactly (new models only)")
     p.add_argument("--classic-channel-mix", action="store_true",
                    help="wider channel mix: shared expert 4*d_model, gated "
                         "routed experts (default: 2*d_model, ungated)")
@@ -232,6 +237,8 @@ def main() -> None:
         if args.classic_channel_mix:
             config.d_ff = 4 * config.d_model
             config.expert_gated = True
+        config.absolute_positions = not args.no_absolute_positions
+        config.block_local_context = args.block_local_context
     if args.block_size is not None:
         config.block_size = args.block_size
     if args.scan_mode is not None:

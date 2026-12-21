@@ -249,8 +249,13 @@ def generate(
     beyond it.  Older text is dropped, as it is in training.
 
     Without ``context_len`` (or with 0) the prompt is compressed into
-    recurrent states once and each finished block is added to them, at
-    absolute positions, so prompt plus output must fit in ``max_len``.
+    recurrent states once and each finished block is added to them, so each
+    block costs the same however long the text.  With absolute positions,
+    prompt plus output must fit in ``max_len`` and positions beyond the
+    trained range are untrained.  It matches training exactly only for models
+    trained with ``block_local_context`` (the prompt is encoded in segments
+    aligned to its end, and each block is one segment); otherwise the
+    context's backward direction sees less than in training.
 
     Committed tokens are passed as fully confident, as revealed tokens are in
     training; the model has never seen revealed tokens with lower confidence.  Each block starts

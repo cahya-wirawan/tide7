@@ -7,6 +7,9 @@
 Each checkpoint is PATH or PATH:CONTEXT_LEN.  Without a context length, the
 one the checkpoint records is used, else its block size; checkpoints from
 before context_len was recorded need it given when it differed.
+PATH:N:carry instead gives the model an N-character prompt and carries its
+state from block to block (generate with context_len=0), as models trained
+with --block-local-context can do exactly.
 
 Every model continues the same held-out passages with the same seeds, and
 gets as much of each passage as its context length.  Reported per model:
@@ -89,6 +92,9 @@ def main() -> None:
     models = []
     for item in args.checkpoints:
         path, _, given = item.partition(":")
+        given, _, mode = given.partition(":")
+        if mode not in ("", "carry"):
+            raise SystemExit(f"unknown mode {mode!r} in {item}; the only one is carry")
         model, saved = load_model(path, device)
         if args.use_ema and "ema" in saved:
             model.load_state_dict(saved["ema"])
@@ -96,12 +102,12 @@ def main() -> None:
                        saved.get("context_len", model.config.block_size))
         if not saved.get("chars"):
             raise SystemExit(f"{path} is not a character-level checkpoint")
-        models.append((path, model, saved["chars"], context_len))
+        models.append((path, model, saved["chars"], context_len, mode == "carry"))
 
     # Prompts end at the same places for every model and in every run (for a
     # given seed and text); each model sees as much text before that point as
     # its context length.
-    if max(n for *_, n in models) > MAX_CONTEXT:
+    if max(n for _, _, _, n, _ in models) > MAX_CONTEXT:
         raise SystemExit(f"context lengths above {MAX_CONTEXT} are not supported")
     generator = torch.Generator().manual_seed(args.seed)
     ends = (MAX_CONTEXT + torch.randint(len(held_out) - MAX_CONTEXT - args.tokens,
@@ -114,7 +120,7 @@ def main() -> None:
           f"    real words {100 * real:.1f}% +- {100 * error:.1f}  "
           f"distinct {100 * distinct:.1f}%  ({n} words)")
 
-    for path, model, chars, context_len in models:
+    for path, model, chars, context_len, carry in models:
         stoi = {c: i for i, c in enumerate(chars)}
         samples = []
         for i, end in enumerate(ends):
@@ -122,10 +128,11 @@ def main() -> None:
             ids = generate(model, prompt, max_new_tokens=args.tokens,
                            steps_per_block=args.steps_per_block,
                            temperature=args.temperature, seed=args.seed + i,
-                           context_len=context_len)
+                           context_len=0 if carry else context_len)
             samples.append("".join(chars[j] for j in ids[len(prompt):].tolist()))
         real, error, distinct, n = score(samples, vocabulary, args.min_word_len)
-        print(f"{path} (context {context_len})\n"
+        how = f"prompt {context_len}, state carried" if carry else f"context {context_len}"
+        print(f"{path} ({how})\n"
               f"    real words {100 * real:.1f}% +- {100 * error:.1f}  "
               f"distinct {100 * distinct:.1f}%  ({n} words)")
         for sample in samples[:args.show]:

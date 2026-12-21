@@ -14,12 +14,12 @@ from tide7 import (DiffusionLossModule, Tide7, Tide7Config, delta_scan,
                    delta_scan_chunked, diffusion_loss, generate, preset)
 
 
-def small_model(num_experts: int = 2) -> Tide7:
+def small_model(num_experts: int = 2, **overrides) -> Tide7:
     torch.manual_seed(0)
     config = Tide7Config(
         vocab_size=40, d_model=64, n_layer=4, n_head=4, head_dim=16,
         block_size=16, max_len=256, num_experts=num_experts,
-        head_rank=32, decay_rank=8,
+        head_rank=32, decay_rank=8, **overrides,
     )
     return Tide7(config)
 
@@ -304,7 +304,8 @@ def test_scan_reset_starts_rows_again():
 
 def test_fla_scan_matches_sequential():
     """The fla kernel (CUDA only; skipped otherwise) computes the same scan,
-    with a starting state and a reset, to TF32 accuracy, gradients included."""
+    with a starting state and several resets, to TF32 accuracy, gradients
+    included."""
     try:
         import fla  # noqa: F401
     except ImportError:
@@ -318,7 +319,7 @@ def test_fla_scan_matches_sequential():
     results = []
     for scan, rows in ((delta_scan, torch.tensor([False, True, True], device="cuda")),
                        (delta_scan_fla, slice(1, None))):
-        out, state = scan(*inputs, reset_at=29, reset_rows=rows)
+        out, state = scan(*inputs, reset_at=(0, 29, 50), reset_rows=rows)
         grads = torch.autograd.grad((out * weights).sum() + state.sum(), inputs)
         results.append((out, state, grads))
     (out0, state0, grads0), (out1, state1, grads1) = results
@@ -330,10 +331,10 @@ def test_fla_scan_matches_sequential():
     assert all(close(g1, g0) for g0, g1 in zip(grads0, grads1))
 
 
-def _nonzero_model(scan_mode: str, num_experts: int, dtype=torch.float32) -> Tide7:
+def _nonzero_model(scan_mode: str, num_experts: int, dtype=torch.float32, **overrides) -> Tide7:
     """Small model with its zero-initialised layers (FiLM, decay, self-
     conditioning) made non-zero, so that every path affects the output."""
-    model = small_model(num_experts)
+    model = small_model(num_experts, **overrides)
     model.config.scan_mode, model.config.chunk_size = scan_mode, 8
     model = model.to(dtype)
     with torch.no_grad():
@@ -351,11 +352,15 @@ def test_single_pass_matches_two_passes():
     """Context and block in one pass (forward(context=...)) give the same
     outputs and gradients as encoding the context first, to float64 rounding.
     It fails if the token shift, the backward scan or FiLM crosses from the
-    block into the context.  Lengths 20 + 12 do not fit chunks of 8."""
+    block into the context.  Lengths 20 + 12 do not fit chunks of 8; with
+    block-local context the context is two segments (4 + 16)."""
     from tide7.diffusion import _prefix_states_with_grad
 
-    for scan_mode, num_experts in (("sequential", 0), ("chunked", 0), ("chunked", 2)):
-        model = _nonzero_model(scan_mode, num_experts, torch.float64)
+    for scan_mode, num_experts, local in (("sequential", 0, False), ("chunked", 0, False),
+                                          ("chunked", 2, False), ("sequential", 0, True),
+                                          ("chunked", 2, True)):
+        model = _nonzero_model(scan_mode, num_experts, torch.float64,
+                               block_local_context=local, absolute_positions=not local)
         torch.manual_seed(1)
         B, C, L = 3, 20, 12
         context, target = torch.randint(0, 40, (B, C)), torch.randint(0, 40, (B, L))
@@ -384,6 +389,54 @@ def test_single_pass_matches_two_passes():
         assert grads0.keys() == grads1.keys()
         for name in grads0:
             assert torch.allclose(grads0[name], grads1[name], atol=1e-10), (scan_mode, name)
+
+
+def test_scan_several_resets():
+    """Restarts at several positions (one at 0, none on a chunk boundary of
+    8): reset rows equal fresh scans of each piece, the others are untouched."""
+    inputs = _scan_inputs(B=2, L=40)
+    rows = torch.tensor([False, True])
+    resets = (0, 5, 13, 30)
+    plain_out, plain_state = delta_scan(*inputs)
+    pieces = [delta_scan(*[x[1:, a:b] for x in inputs[:7]])
+              for a, b in zip(resets, (*resets[1:], 40))]
+    for scan in (delta_scan, lambda *a, **kw: delta_scan_chunked(*a, chunk_size=8, **kw)):
+        out, state = scan(*inputs, reset_at=resets, reset_rows=rows)
+        assert torch.allclose(out[0], plain_out[0], atol=1e-5)
+        assert torch.allclose(state[0], plain_state[0], atol=1e-5)
+        assert torch.allclose(out[1:], torch.cat([o for o, _ in pieces], 1), atol=1e-5)
+        assert torch.allclose(state[1:], pieces[-1][1], atol=1e-5)
+
+
+def test_block_local_states_carry():
+    """With block-local context, encoding a context in one call gives the
+    same states as adding it block by block, as generation with a carried
+    state does: first the part before the last whole blocks, then each block.
+    Without it they differ (the backward direction sees the whole context)."""
+    for local in (True, False):
+        model = _nonzero_model("chunked", 0, torch.float64, block_local_context=local,
+                               absolute_positions=False).eval()
+        context = torch.randint(0, 40, (2, 70))   # 6 + 4 blocks of 16
+        whole = model.encode_states(context)
+        states = model.encode_states(context[:, :6])
+        for start in range(6, 70, 16):
+            states = model.encode_states(context[:, start:start + 16], prefix_states=states)
+        same = all(torch.allclose(a, b, atol=1e-12) for a, b in zip(whole, states))
+        assert same == local
+
+
+def test_no_positions_has_no_length_limit():
+    model = small_model(0, absolute_positions=False).eval()
+    assert model.pos is None and not any("pos." in n for n in model.state_dict())
+    with torch.no_grad():
+        model(torch.randint(0, 40, (1, 300)), t=torch.tensor([0.5]))   # max_len is 256
+    ids = generate(model, [1, 2, 3], max_new_tokens=300, steps_per_block=2, seed=0)
+    assert ids.numel() == 303
+    # Saved configs from before these options keep positions and full context.
+    old = {k: v for k, v in vars(small_model(0).config).items()
+           if k not in ("absolute_positions", "block_local_context")}
+    config = Tide7Config.from_dict(old)
+    assert config.absolute_positions and not config.block_local_context
 
 
 def test_diffusion_loss_single_pass():
