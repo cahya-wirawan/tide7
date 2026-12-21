@@ -432,6 +432,10 @@ def test_no_positions_has_no_length_limit():
         model(torch.randint(0, 40, (1, 300)), t=torch.tensor([0.5]))   # max_len is 256
     ids = generate(model, [1, 2, 3], max_new_tokens=300, steps_per_block=2, seed=0)
     assert ids.numel() == 303
+    # Re-encoding a window longer than max_len is fine without positions.
+    ids = generate(model, list(range(1, 40)) * 8, max_new_tokens=8, steps_per_block=2,
+                   seed=0, context_len=300)
+    assert ids.numel() == 320
     # Saved configs from before these options keep positions and full context.
     old = {k: v for k, v in vars(small_model(0).config).items()
            if k not in ("absolute_positions", "block_local_context")}

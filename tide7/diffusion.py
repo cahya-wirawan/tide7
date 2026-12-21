@@ -284,7 +284,8 @@ def generate(
     generated: list[int] = []
     block_size = model.config.block_size
     if context_len:
-        if context_len + block_size > model.config.max_len:
+        # Only a position table limits the length.
+        if getattr(model, "pos", None) is not None and context_len + block_size > model.config.max_len:
             raise ValueError(f"context_len + block_size exceeds max_len "
                              f"({model.config.max_len})")
         offset = context_len
