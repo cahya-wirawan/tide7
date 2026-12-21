@@ -72,6 +72,7 @@ def diffusion_loss(
     calibration_weight: float = 0.1,
     self_cond_prob: float = 0.0,
     t: torch.Tensor | None = None,
+    single_pass: bool = True,
 ) -> LossOutput:
     """Compute the full TIDE-7 training loss for a batch of clean sequences.
 
@@ -80,14 +81,26 @@ def diffusion_loss(
     and loss apply only to the remaining target block — exactly matching
     blockwise generation.  With ``context_len=0`` the whole sequence is the
     diffusion canvas (infilling-style training).
+
+    With ``single_pass`` (and a model that accepts ``context``), context and
+    block go through each layer together instead of encoding the context
+    first: the same loss and gradients, with half as many layer calls.  The
+    consistency loss needs the context states for its teacher, so it keeps
+    the two passes.
     """
     device = x0.device
     B = x0.shape[0]
+    single_pass = (single_pass and context_len > 0
+                   and getattr(model, "accepts_context", False)
+                   and not (consistency_weight > 0 and ema_model is not None))
+    context = prefix_states = None
     if context_len > 0:
         context, target = x0[:, :context_len], x0[:, context_len:]
-        prefix_states = _prefix_states_with_grad(model, context)
+        if not single_pass:
+            prefix_states = _prefix_states_with_grad(model, context)
+            context = None
     else:
-        target, prefix_states = x0, None
+        target = x0
     L = target.shape[1]
 
     if t is None:
@@ -108,11 +121,12 @@ def diffusion_loss(
 
     def run(mdl, x_in, t_in, dt_in, revealed_in, conf_in, positions,
             self_cond_ids=None, self_cond_conf=None):
+        where = (dict(context=context) if single_pass
+                 else dict(prefix_states=prefix_states, position_offset=context_len))
         return mdl(
             x_in, t=t_in, dt=dt_in, revealed=revealed_in, confidence=conf_in,
-            prefix_states=prefix_states, logit_positions=positions,
-            self_cond_ids=self_cond_ids, self_cond_conf=self_cond_conf,
-            position_offset=context_len,
+            logit_positions=positions,
+            self_cond_ids=self_cond_ids, self_cond_conf=self_cond_conf, **where,
         )
 
     # Optional self-conditioning: a no-grad first pass predicts the masked

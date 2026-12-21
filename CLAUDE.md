@@ -42,11 +42,12 @@ No linter, formatter or package build is configured. Scripts import `tide7` from
 
 ## Architecture
 
-**Block-to-block flow.** The prompt or previous blocks are compressed into a list of per-layer forward states, each `(B, n_head, head_dim, head_dim)`. These are passed as `prefix_states` when denoising the next block, and `position_offset` must advance with them. There are two encoders that must stay equivalent:
+**Block-to-block flow.** The prompt or previous blocks are compressed into a list of per-layer forward states, each `(B, n_head, head_dim, head_dim)`. These are passed as `prefix_states` when denoising the next block, and `position_offset` must advance with them. Three ways of feeding context must stay equivalent:
 - `Tide7.encode_states` (`model.py`): no-grad, eval mode, used by `generate`.
-- `_prefix_states_with_grad` (`diffusion.py`): keeps gradients, used by `diffusion_loss`, so the context encoder trains with the denoiser.
+- `_prefix_states_with_grad` (`diffusion.py`): keeps gradients; `diffusion_loss` uses it only with the consistency loss, whose EMA teacher needs the states.
+- `Tide7.forward(context=...)`, the single pass that `diffusion_loss` uses otherwise: context and block go through each layer together. It stays exact only because nothing crosses from the block into the context: `neighbour_mix` and the MoE aux loss take a `split`/`context_len`, the backward scan restarts at the context end (`reset_at`/`reset_rows`), and context positions get their own FiLM and decay noise level (t = dt = 0). `test_single_pass_matches_two_passes` checks this to float64 rounding. The single pass is 14% faster at context 32 and no faster at context 256, where the GPU work is the same.
 
-Both use `t=0`, all positions revealed and confidence 1. Revealed tokens always have confidence 1 in training, so `generate` passes committed tokens as fully confident too. A training example is `context_len` clean tokens plus one target block; only the target is masked and supervised.
+All three use `t=0`, all positions revealed and confidence 1. Revealed tokens always have confidence 1 in training, so `generate` passes committed tokens as fully confident too. A training example is `context_len` clean tokens plus one target block; only the target is masked and supervised.
 
 **Noise/confidence-controlled memory** spans two places. `Tide7.forward` turns `revealed` and `confidence` into a `write_gate` and `uncertainty`; `BiDeltaTimeMix.decay_alpha` combines `uncertainty` and noise level `t` into the per-channel decay. `test_noise_adaptive_decay_direction` pins the signs: higher noise means a longer horizon, higher uncertainty a shorter one.
 
@@ -55,11 +56,11 @@ Both use `t=0`, all positions revealed and confidence 1. Revealed tokens always 
 - `delta_scan_chunked` (`"chunked"`): the default, a WY-style triangular solve per chunk. It rescales by up to `exp(chunk_size / 2 * MAX_DECAY)`, so `chunk_size <= 32` and `MAX_DECAY = 5` together keep float32 from overflowing; don't raise either alone.
 - `delta_scan_triton` (`"triton"`, `triton_scan.py`): CUDA only, power-of-two `head_dim`. Its backward pass recomputes through the chunked scan.
 
-Any change to the recurrence must be made in all three. The tests compare only sequential and chunked; Triton is compared only by the benchmark on CUDA.
+Any change to the recurrence, including the `reset_at` restart, must be made in all three. The tests compare only sequential and chunked; Triton is compared only by the benchmark on CUDA.
 
 `run_delta_scan` turns autocast off, because autocast would run the scan's matmuls in half precision whatever the input dtype.
 
-**Training speed** is limited by launching thousands of small GPU operations per step, not by arithmetic, so prefer stacking tensors over handling them one by one. `--compile` calls `Tide7.compile_blocks`, which compiles each layer in place (only `time_mix` when there are routed experts, since routing branches on data).
+**Training speed** at short contexts is limited by launching thousands of small GPU operations per step, not by arithmetic, so prefer stacking tensors over handling them one by one. At long contexts the step is GPU-bound and the chunked scan takes about half of it (mostly small float32 matmuls and elementwise kernels; the triangular solve is ~5%). `--compile` calls `Tide7.compile_blocks`, which compiles each layer in place (only `time_mix` when there are routed experts, since routing branches on data).
 
 **Conventions**
 - `[MASK]` is id `vocab_size`: the embedding has `vocab_size + 1` rows, but the head emits `vocab_size` logits, so the mask is never predicted.

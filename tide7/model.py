@@ -58,18 +58,27 @@ class RMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
 
 
-def neighbour_mix(x: torch.Tensor, mu: torch.Tensor) -> torch.Tensor:
+def _neighbours(x: torch.Tensor) -> torch.Tensor:
+    """Mean of each position's two neighbours, the ends repeating themselves."""
+    if x.shape[1] == 1:
+        return x
+    # cat rather than F.pad: torch.compile can fuse it.
+    prev = torch.cat([x[:, :1], x[:, :-1]], dim=1)
+    nxt = torch.cat([x[:, 1:], x[:, -1:]], dim=1)
+    return 0.5 * (prev + nxt)
+
+
+def neighbour_mix(x: torch.Tensor, mu: torch.Tensor, split: int = 0) -> torch.Tensor:
     """Dual token shift: interpolate each position with both neighbours.
 
     ``mu``: (P, D) learned mixes for P projections.  Returns (P, B, L, D).
+    With ``split`` > 0, positions before and after it are separate sequences
+    that do not see each other.
     """
-    if x.shape[1] == 1:
-        neighbours = x
+    if split:
+        neighbours = torch.cat([_neighbours(x[:, :split]), _neighbours(x[:, split:])], dim=1)
     else:
-        # cat rather than F.pad: torch.compile can fuse it.
-        prev = torch.cat([x[:, :1], x[:, :-1]], dim=1)
-        nxt = torch.cat([x[:, 1:], x[:, -1:]], dim=1)
-        neighbours = 0.5 * (prev + nxt)
+        neighbours = _neighbours(x)
     mu = torch.sigmoid(mu)
     return mu[:, None, None] * x[None] + (1.0 - mu[:, None, None]) * neighbours[None]
 
@@ -122,8 +131,14 @@ def delta_scan(
     write: torch.Tensor,   # (B, L, H) write gate in [0, 1]
     erase: torch.Tensor,   # (B, L, H) erase gate in [0, 1]
     init_state: torch.Tensor | None = None,  # (B, H, Dh, Dh)
+    reset_at: int | None = None,
+    reset_rows: torch.Tensor | None = None,  # (B,) bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """One directional delta-RWKV scan.  Returns (outputs, final_state)."""
+    """One directional delta-RWKV scan.  Returns (outputs, final_state).
+
+    With ``reset_at``, the rows selected by ``reset_rows`` drop their state
+    just before that position and start again from zero.
+    """
     B, L, H, Dh = k.shape
     if init_state is None:
         state = k.new_zeros(B, H, Dh, Dh)
@@ -131,6 +146,8 @@ def delta_scan(
         state = init_state
     outs = []
     for t in range(L):
+        if t == reset_at:
+            state = state * (~reset_rows).to(state.dtype)[:, None, None, None]
         # Forget: decay each key channel of the state.
         state = state * alpha[:, t][:, :, None, :]
         # Delta-rule erase along direction a_t.
@@ -153,9 +170,12 @@ def delta_scan_chunked(
     erase: torch.Tensor,
     init_state: torch.Tensor | None = None,
     chunk_size: int = 32,
+    reset_at: int | None = None,
+    reset_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunk-parallel delta-RWKV scan, mathematically identical to
-    :func:`delta_scan` but sequential only across chunks.
+    :func:`delta_scan` but sequential only across chunks.  A chunk boundary
+    is placed at ``reset_at``, where the state is reset between chunks.
 
     Derivation (per chunk, indices local, ``S0`` = incoming state,
     ``G_t = prod_{s<=t} alpha_s`` chunk-local cumulative decay): define the
@@ -202,10 +222,16 @@ def delta_scan_chunked(
     else:
         state = init_state.reshape(B * H, Dh, Dh).to(work_dtype)
 
+    starts = list(range(0, L, chunk_size))
+    if reset_at is not None and 0 <= reset_at < L:
+        starts = [*range(0, reset_at, chunk_size), *range(reset_at, L, chunk_size)]
+        keep = (~reset_rows)[:, None].expand(B, H).reshape(B * H, 1, 1).to(work_dtype)
+
     outs = []
-    for start in range(0, L, chunk_size):
-        end = min(start + chunk_size, L)
+    for start, end in zip(starts, starts[1:] + [L]):
         C = end - start
+        if start == reset_at:
+            state = state * keep
         # Row order: all erase vectors, then all readouts (or writes).
         q = queries[:, start:end].transpose(1, 2)                  # (BH, 2, C, Dh)
         p = keys[:, start:end].transpose(1, 2)
@@ -254,6 +280,8 @@ def run_delta_scan(
     k: torch.Tensor, v: torch.Tensor, r: torch.Tensor, a: torch.Tensor,
     alpha: torch.Tensor, write: torch.Tensor, erase: torch.Tensor,
     init_state: torch.Tensor | None = None,
+    reset_at: int | None = None,
+    reset_rows: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch to the scan implementation selected by ``config.scan_mode``.
 
@@ -261,14 +289,15 @@ def run_delta_scan(
     whatever the inputs' dtype.
     """
     args = (k, v, r, a, alpha, write, erase, init_state)
+    reset = dict(reset_at=reset_at, reset_rows=reset_rows)
     with torch.autocast(device_type=k.device.type, enabled=False):
         if config.scan_mode == "sequential":
-            return delta_scan(*args)
+            return delta_scan(*args, **reset)
         if config.scan_mode == "triton":
             from .triton_scan import delta_scan_triton
 
-            return delta_scan_triton(*args, chunk_size=config.chunk_size)
-        return delta_scan_chunked(*args, chunk_size=config.chunk_size)
+            return delta_scan_triton(*args, chunk_size=config.chunk_size, **reset)
+        return delta_scan_chunked(*args, chunk_size=config.chunk_size, **reset)
 
 
 # --------------------------------------------------------------------------- #
@@ -307,7 +336,7 @@ class BiDeltaTimeMix(nn.Module):
     def decay_alpha(
         self, x: torch.Tensor, t: torch.Tensor, uncertainty: torch.Tensor
     ) -> torch.Tensor:
-        """Per-token decay alpha (B, L, H, Dh) in (0, 1).
+        """Per-token decay alpha (B, L, H, Dh) in (0, 1); ``t`` is (B,) or (B, L).
 
         decay = softplus(base - beta*(t-1/2) + eta*uncertainty + lowrank(x))
         High noise -> smaller decay -> longer horizon.  Uncertain tokens ->
@@ -316,9 +345,10 @@ class BiDeltaTimeMix(nn.Module):
         B, L, _ = x.shape
         cfg = self.config
         lowrank = self.Wdecay2(torch.tanh(self.Wdecay1(x))).view(B, L, cfg.n_head, cfg.head_dim)
+        t = t.float() if t.dim() == 2 else t.float()[:, None]
         decay = (
             self.decay_base[None, None]
-            - self.beta[None, None] * (t.float() - 0.5)[:, None, None, None]
+            - self.beta[None, None] * (t - 0.5)[:, :, None, None]
             + self.eta[None, None] * uncertainty[:, :, None, None]
             + lowrank
         )
@@ -327,16 +357,19 @@ class BiDeltaTimeMix(nn.Module):
     def forward(
         self,
         x: torch.Tensor,             # (B, L, D)
-        t: torch.Tensor,             # (B,) noise level
+        t: torch.Tensor,             # (B,) noise level, or (B, L) per token
         write_gate: torch.Tensor,    # (B, L) in [0, 1]
         uncertainty: torch.Tensor,   # (B, L) in [0, 1]
         prefix_state: torch.Tensor | None = None,
         suffix_state: torch.Tensor | None = None,
+        context_len: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """With ``context_len``, the first positions are clean context, which
+        the rest of the sequence reads but which never reads the rest."""
         cfg = self.config
         B, L, _ = x.shape
         H, Dh = cfg.n_head, cfg.head_dim
-        xr, xk, xv, xa = neighbour_mix(x, self.mu)
+        xr, xk, xv, xa = neighbour_mix(x, self.mu, split=context_len)
 
         def heads(y: torch.Tensor) -> torch.Tensor:
             return y.view(B, L, H, Dh)
@@ -366,9 +399,15 @@ class BiDeltaTimeMix(nn.Module):
             y = torch.stack([y.to(alpha.dtype) for y in ys])
             return torch.cat([y, y.flip(2)], dim=1)
 
+        # The backward direction reads the block before the context, and starts
+        # again from zero where the context begins.
+        reset = {}
+        if context_len:
+            reset = dict(reset_at=L - context_len,
+                         reset_rows=torch.arange(2 * B, device=x.device) >= B)
         out, final_states = run_delta_scan(
             cfg, *both_directions(k, v, r_heads, a, alpha),
-            *both_directions(write, erase), init_state)
+            *both_directions(write, erase), init_state, **reset)
         fwd, bwd = out[:B], out[B:].flip(1)
         final_state = final_states[:B]
 
@@ -412,8 +451,10 @@ class ChannelMixMoE(nn.Module):
         )
         self.router = nn.Linear(d, config.num_experts, bias=False) if config.num_experts else None
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        xr, xk = neighbour_mix(x, self.mu)
+    def forward(self, x: torch.Tensor, context_len: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+        """With ``context_len``, the first positions are a separate sequence and
+        are left out of the load-balancing loss."""
+        xr, xk = neighbour_mix(x, self.mu, split=context_len)
         # Shared expert sees the token-shifted input (classic RWKV channel mix).
         out = torch.sigmoid(self.shared.Wr(xr)) * self.shared.Wv(
             torch.relu(self.shared.Wk(xk)) ** 2
@@ -433,6 +474,9 @@ class ChannelMixMoE(nn.Module):
                     routed[selected] = expert(flat[selected]).to(routed.dtype)
             out = out + (routed * top_prob[:, None].to(flat.dtype)).view(B, L, D)
             # Switch-style load-balancing loss.
+            if context_len:
+                top_idx = top_idx.view(B, L)[:, context_len:].reshape(-1)
+                router_probs = router_probs.view(B, L, -1)[:, context_len:].reshape(top_idx.numel(), -1)
             fraction = F.one_hot(top_idx, self.config.num_experts).float().mean(0)
             aux = self.config.num_experts * (fraction * router_probs.mean(0)).sum()
         return out, aux
@@ -457,14 +501,25 @@ class TideBlock(nn.Module):
         self.drop = nn.Dropout(config.dropout)
 
     def forward(self, x, t, t_emb, write_gate, uncertainty,
-                prefix_state=None, suffix_state=None):
+                prefix_state=None, suffix_state=None,
+                context_len=0, context_t_emb=None):
+        """With ``context_len``, the first positions are clean context and are
+        conditioned on ``context_t_emb`` instead of ``t_emb``."""
         scale, shift = self.film(t_emb).chunk(2, dim=-1)
-        h = self.ln1(x) * (1.0 + scale[:, None]) + shift[:, None]
+        h = self.ln1(x)
+        if context_len:
+            c_scale, c_shift = self.film(context_t_emb).chunk(2, dim=-1)
+            h = torch.cat([
+                h[:, :context_len] * (1.0 + c_scale[:, None]) + c_shift[:, None],
+                h[:, context_len:] * (1.0 + scale[:, None]) + shift[:, None],
+            ], dim=1)
+        else:
+            h = h * (1.0 + scale[:, None]) + shift[:, None]
         mixed, final_state = self.time_mix(
-            h, t, write_gate, uncertainty, prefix_state, suffix_state
+            h, t, write_gate, uncertainty, prefix_state, suffix_state, context_len
         )
         x = x + self.drop(mixed)
-        channel_out, aux = self.channel_mix(self.ln2(x))
+        channel_out, aux = self.channel_mix(self.ln2(x), context_len)
         x = x + self.drop(channel_out)
         return x, final_state, aux
 
@@ -480,6 +535,8 @@ class ModelOutput:
 
 class Tide7(nn.Module):
     """Masked-diffusion denoiser: predicts clean tokens p(x0 | x_t, t, dt)."""
+
+    accepts_context = True  # forward(context=...): see diffusion_loss
 
     def __init__(self, config: Tide7Config):
         super().__init__()
@@ -552,12 +609,21 @@ class Tide7(nn.Module):
         self_cond_ids: torch.Tensor | None = None,
         self_cond_conf: torch.Tensor | None = None,
         position_offset: int = 0,
+        context: torch.Tensor | None = None,      # (B, C) clean ids
     ) -> ModelOutput:
+        """Denoise ``x_t``.  Earlier text comes either as ``prefix_states`` from
+        :meth:`encode_states`, or as ``context`` ids, read in the same pass:
+        each layer then runs over context and block together, which gives the
+        same result with half as many layer calls.  ``context`` starts at
+        ``position_offset``; outputs cover only ``x_t``."""
         cfg = self.config
         B, L = x_t.shape
-        if position_offset + L > cfg.max_len:
+        C = 0 if context is None else context.shape[1]
+        if C and (prefix_states or suffix_states or return_states):
+            raise ValueError("context cannot be combined with states")
+        if position_offset + C + L > cfg.max_len:
             raise ValueError(
-                f"position_offset + length ({position_offset + L}) exceeds "
+                f"position_offset + length ({position_offset + C + L}) exceeds "
                 f"max_len ({cfg.max_len})"
             )
         if dt is None:
@@ -574,15 +640,24 @@ class Tide7(nn.Module):
             torch.full_like(confidence, cfg.mask_write_floor),
         )
         uncertainty = 1.0 - confidence
+        t_emb = self.time_emb(t, dt)
+        context_t_emb = None
+        if C:
+            # Context as encode_states sees it: clean, certain, at t = dt = 0.
+            write_gate = torch.cat([torch.ones_like(write_gate[:, :1]).expand(B, C), write_gate], 1)
+            uncertainty = torch.cat([torch.zeros_like(uncertainty[:, :1]).expand(B, C), uncertainty], 1)
+            zeros = torch.zeros_like(t)
+            context_t_emb = self.time_emb(zeros, zeros)
+            t = torch.cat([zeros[:, None].expand(B, C), t[:, None].expand(B, L)], 1)
 
-        positions = torch.arange(position_offset, position_offset + L, device=x_t.device)
-        h = self.emb(x_t) + self.pos(positions)[None]
+        positions = torch.arange(position_offset, position_offset + C + L, device=x_t.device)
+        h = self.emb(x_t if not C else torch.cat([context, x_t], 1)) + self.pos(positions)[None]
         if self_cond_ids is not None:
             conf = self_cond_conf if self_cond_conf is not None else torch.ones_like(confidence)
-            h = h + self.self_cond_proj(self.emb(self_cond_ids)) * conf[:, :, None]
+            extra = self.self_cond_proj(self.emb(self_cond_ids)) * conf[:, :, None]
+            h = h + extra if not C else torch.cat([h[:, :C], h[:, C:] + extra], 1)
         h = self.drop(h)
 
-        t_emb = self.time_emb(t, dt)
         aux_total = h.new_zeros(())
         states: list[torch.Tensor] = []
         for i, block in enumerate(self.blocks):
@@ -590,11 +665,12 @@ class Tide7(nn.Module):
                 h, t, t_emb, write_gate, uncertainty,
                 prefix_state=prefix_states[i] if prefix_states else None,
                 suffix_state=suffix_states[i] if suffix_states else None,
+                context_len=C, context_t_emb=context_t_emb,
             )
             aux_total = aux_total + aux
             if return_states:
                 states.append(final_state)
-        h = self.ln_out(h)
+        h = self.ln_out(h[:, C:])
         return ModelOutput(
             logits=self.compute_logits(h, logit_positions),
             confidence_logits=self.confidence_head(h).squeeze(-1),

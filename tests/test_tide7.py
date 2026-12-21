@@ -285,6 +285,111 @@ def test_prefix_states_condition_next_block():
     assert not torch.allclose(plain, conditioned, atol=1e-6)
 
 
+def test_scan_reset_starts_rows_again():
+    """Reset rows equal a fresh scan from reset_at on; the others are untouched.
+    reset_at 13 is not a multiple of any chunk size used."""
+    inputs = _scan_inputs(B=3, L=40)
+    rows = torch.tensor([False, True, True])
+    plain_out, plain_state = delta_scan(*inputs)
+    tail_out, tail_state = delta_scan(*[x[1:, 13:] for x in inputs[:7]])
+    for scan in (delta_scan, *(lambda *a, c=c, **kw: delta_scan_chunked(*a, chunk_size=c, **kw)
+                               for c in (1, 8, 32))):
+        out, state = scan(*inputs, reset_at=13, reset_rows=rows)
+        assert torch.allclose(out[0], plain_out[0], atol=1e-5)
+        assert torch.allclose(state[0], plain_state[0], atol=1e-5)
+        assert torch.allclose(out[1:, :13], plain_out[1:, :13], atol=1e-5)
+        assert torch.allclose(out[1:, 13:], tail_out, atol=1e-5)
+        assert torch.allclose(state[1:], tail_state, atol=1e-5)
+
+
+def _nonzero_model(scan_mode: str, num_experts: int, dtype=torch.float32) -> Tide7:
+    """Small model with its zero-initialised layers (FiLM, decay, self-
+    conditioning) made non-zero, so that every path affects the output."""
+    model = small_model(num_experts)
+    model.config.scan_mode, model.config.chunk_size = scan_mode, 8
+    model = model.to(dtype)
+    with torch.no_grad():
+        for p in model.parameters():
+            if not p.any():
+                p.normal_(0, 0.05)
+    return model
+
+
+def _grads(model):
+    return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def test_single_pass_matches_two_passes():
+    """Context and block in one pass (forward(context=...)) give the same
+    outputs and gradients as encoding the context first, to float64 rounding.
+    It fails if the token shift, the backward scan or FiLM crosses from the
+    block into the context.  Lengths 20 + 12 do not fit chunks of 8."""
+    from tide7.diffusion import _prefix_states_with_grad
+
+    for scan_mode, num_experts in (("sequential", 0), ("chunked", 0), ("chunked", 2)):
+        model = _nonzero_model(scan_mode, num_experts, torch.float64)
+        torch.manual_seed(1)
+        B, C, L = 3, 20, 12
+        context, target = torch.randint(0, 40, (B, C)), torch.randint(0, 40, (B, L))
+        masked = torch.rand(B, L) < 0.5
+        x_t = torch.where(masked, torch.full_like(target, model.mask_id), target)
+        kwargs = dict(t=torch.rand(B, dtype=torch.float64), revealed=~masked,
+                      confidence=(~masked).double(),
+                      self_cond_ids=torch.randint(0, 40, (B, L)),
+                      self_cond_conf=torch.rand(B, L, dtype=torch.float64))
+        kwargs["dt"] = kwargs["t"] / 2
+        weights = torch.randn(B, L, 40, dtype=torch.float64)
+        results = []
+        for single in (False, True):
+            model.zero_grad()
+            if single:
+                out = model(x_t, context=context, **kwargs)
+            else:
+                out = model(x_t, prefix_states=_prefix_states_with_grad(model, context),
+                            position_offset=C, **kwargs)
+            ((out.logits * weights).sum() + out.confidence_logits.sum()
+             + out.aux_loss).backward()
+            results.append((out.logits.detach(), out.aux_loss.detach(), _grads(model)))
+        (logits0, aux0, grads0), (logits1, aux1, grads1) = results
+        assert torch.allclose(logits0, logits1, atol=1e-12), scan_mode
+        assert torch.allclose(aux0, aux1, atol=1e-12)
+        assert grads0.keys() == grads1.keys()
+        for name in grads0:
+            assert torch.allclose(grads0[name], grads1[name], atol=1e-10), (scan_mode, name)
+
+
+def test_diffusion_loss_single_pass():
+    """diffusion_loss gives the same loss and gradients either way, with and
+    without self-conditioning; models without ``accepts_context`` and the
+    consistency loss keep the two passes."""
+    for self_cond_prob in (0.0, 1.0):
+        model = _nonzero_model("chunked", 2)
+        x0 = torch.randint(0, 40, (3, 36))
+        results = []
+        for single in (False, True):
+            model.zero_grad()
+            torch.manual_seed(2)
+            out = diffusion_loss(model, x0, context_len=20,
+                                 self_cond_prob=self_cond_prob, single_pass=single)
+            out.total.backward()
+            results.append((out.total.detach(), _grads(model)))
+        (loss0, grads0), (loss1, grads1) = results
+        assert torch.allclose(loss0, loss1, atol=1e-6)
+        for name in grads0:
+            assert torch.allclose(grads0[name], grads1[name], atol=1e-5, rtol=1e-4), name
+
+    model = small_model(0)
+    ema_model = copy.deepcopy(model)
+    calls = _record_forward_calls(model)
+    diffusion_loss(model, torch.randint(0, 40, (2, 26)), context_len=10)
+    assert len(calls) == 1 and calls[0][1]["context"].shape == (2, 10)
+    calls.clear()
+    diffusion_loss(model, torch.randint(0, 40, (2, 26)), context_len=10,
+                   ema_model=ema_model, consistency_weight=1.0)
+    assert calls[0][1]["return_states"]
+    assert all(kwargs.get("context") is None for _, kwargs in calls)
+
+
 def test_transformer_baseline_matches_interface():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmarks"))
     from transformer_baseline import TransformerDenoiser

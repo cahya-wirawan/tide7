@@ -79,6 +79,8 @@ class TransformerDenoiser(Tide7):
     """Same interface as Tide7.  Its "states" are the context token ids, which
     are re-read together with the block on every forward (no KV cache)."""
 
+    accepts_context = False  # it reads context and block together already
+
     def __init__(self, config: Tide7Config):
         super().__init__(config)
         # Match TIDE-7's size; its position table is replaced by rotary encoding.
