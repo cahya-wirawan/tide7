@@ -1,7 +1,7 @@
 """Benchmark TIDE-7 delta-scan implementations.
 
     python benchmarks/bench_scan.py                 # CPU shapes
-    python benchmarks/bench_scan.py --device cuda   # GPU (adds Triton if present)
+    python benchmarks/bench_scan.py --device cuda   # GPU (adds Triton and fla if present)
 
 Reports forward and forward+backward time for the sequential reference,
 the chunk-parallel scan (chunk sizes 8/16/32), and the fused Triton kernel
@@ -71,6 +71,13 @@ def main() -> None:
             modes["triton"] = lambda *x: delta_scan_triton(*x)
         except Exception as exc:  # pragma: no cover
             print(f"triton unavailable: {exc}")
+        try:
+            import fla  # noqa: F401
+            from tide7.fla_scan import delta_scan_fla
+
+            modes["fla"] = lambda *x: delta_scan_fla(*x)
+        except ImportError as exc:  # pragma: no cover
+            print(f"fla unavailable: {exc}")
 
     # (label, B, L, H, Dh): generation block, tiny training, small, base-ish.
     shapes = [

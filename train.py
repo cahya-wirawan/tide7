@@ -137,7 +137,7 @@ def parse_args() -> argparse.Namespace:
     # Model
     p.add_argument("--preset", choices=["tiny", "mini", "small", "base", "large"], default="tiny")
     p.add_argument("--block-size", type=int, default=None, help="override preset block size")
-    p.add_argument("--scan-mode", choices=["chunked", "sequential", "triton"],
+    p.add_argument("--scan-mode", choices=["chunked", "sequential", "triton", "fla"],
                    default=None, help="delta-scan implementation (default: chunked)")
     p.add_argument("--chunk-size", type=int, default=None,
                    help="chunk-parallel scan chunk size (1-32, default 32)")

@@ -302,6 +302,34 @@ def test_scan_reset_starts_rows_again():
         assert torch.allclose(state[1:], tail_state, atol=1e-5)
 
 
+def test_fla_scan_matches_sequential():
+    """The fla kernel (CUDA only; skipped otherwise) computes the same scan,
+    with a starting state and a reset, to TF32 accuracy, gradients included."""
+    try:
+        import fla  # noqa: F401
+    except ImportError:
+        return
+    if not torch.cuda.is_available():
+        return
+    from tide7.fla_scan import delta_scan_fla
+
+    inputs = [x.cuda().double().requires_grad_() for x in _scan_inputs(B=3, L=70, Dh=32)]
+    weights = torch.randn(3, 70, 4, 32, device="cuda", dtype=torch.float64)
+    results = []
+    for scan, rows in ((delta_scan, torch.tensor([False, True, True], device="cuda")),
+                       (delta_scan_fla, slice(1, None))):
+        out, state = scan(*inputs, reset_at=29, reset_rows=rows)
+        grads = torch.autograd.grad((out * weights).sum() + state.sum(), inputs)
+        results.append((out, state, grads))
+    (out0, state0, grads0), (out1, state1, grads1) = results
+
+    def close(x, ref):
+        return ((x - ref).abs().max() / ref.abs().max()).item() < 1e-2
+
+    assert close(out1, out0) and close(state1, state0)
+    assert all(close(g1, g0) for g0, g1 in zip(grads0, grads1))
+
+
 def _nonzero_model(scan_mode: str, num_experts: int, dtype=torch.float32) -> Tide7:
     """Small model with its zero-initialised layers (FiLM, decay, self-
     conditioning) made non-zero, so that every path affects the output."""

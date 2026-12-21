@@ -12,6 +12,7 @@ source .venv/bin/activate              # Python 3.12 venv managed with uv
 #   uv venv --python 3.12 .venv
 #   uv pip install -r requirements.txt pytest "torch==2.12.0+cu126" \
 #     --extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match
+#   uv pip install fla-core==0.6.2   # optional: --scan-mode fla (CUDA)
 
 # Tests (run on CPU, a few seconds in total)
 python tests/test_tide7.py             # all tests, no pytest needed
@@ -51,12 +52,13 @@ All three use `t=0`, all positions revealed and confidence 1. Revealed tokens al
 
 **Noise/confidence-controlled memory** spans two places. `Tide7.forward` turns `revealed` and `confidence` into a `write_gate` and `uncertainty`; `BiDeltaTimeMix.decay_alpha` combines `uncertainty` and noise level `t` into the per-channel decay. `test_noise_adaptive_decay_direction` pins the signs: higher noise means a longer horizon, higher uncertainty a shorter one.
 
-**Three delta-scan implementations compute the same maths**, dispatched by `run_delta_scan` on `config.scan_mode`:
+**Four delta-scan implementations compute the same maths**, dispatched by `run_delta_scan` on `config.scan_mode`:
 - `delta_scan` (`"sequential"`): the reference loop.
 - `delta_scan_chunked` (`"chunked"`): the default, a WY-style triangular solve per chunk. It rescales by up to `exp(chunk_size / 2 * MAX_DECAY)`, so `chunk_size <= 32` and `MAX_DECAY = 5` together keep float32 from overflowing; don't raise either alone.
 - `delta_scan_triton` (`"triton"`, `triton_scan.py`): CUDA only, power-of-two `head_dim`. Its backward pass recomputes through the chunked scan.
+- `delta_scan_fla` (`"fla"`, `fla_scan.py`): CUDA only, needs `fla-core`. It maps the recurrence onto flash-linear-attention's `chunk_rwkv7` (the module docstring derives the mapping; fla's state is the transpose of ours) and runs restarts as variable-length sequences. Its matmuls are TF32, so it agrees to ~1e-3; keep its inputs float32, since in bfloat16 the decay gradient was off by up to 10%. The kernel call is excluded from `torch.compile` and the mapping is not, so the layer must hand it separate tensors, never one stacked tensor (unstacking outside the compiled graph cost ~20% of a step). Slower than chunked at context 32, faster from a few hundred tokens, and it compiles in seconds where the chunked scan's compile time grows with the number of chunks.
 
-Any change to the recurrence, including the `reset_at` restart, must be made in all three. The tests compare only sequential and chunked; Triton is compared only by the benchmark on CUDA.
+Any change to the recurrence, including the `reset_at` restart, must be made in all four. The CPU tests compare sequential and chunked; `test_fla_scan_matches_sequential` runs only with CUDA and fla installed; Triton is compared only by the benchmark on CUDA.
 
 `run_delta_scan` turns autocast off, because autocast would run the scan's matmuls in half precision whatever the input dtype.
 

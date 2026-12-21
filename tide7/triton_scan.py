@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import torch
 
-from .model import delta_scan_chunked
+from .model import delta_scan_chunked, row_mask
 
 try:
     import triton
@@ -93,7 +93,7 @@ class _TritonDeltaScan(torch.autograd.Function):
         if reset_at is None:
             keep = k.new_ones(B, dtype=torch.float32)
         else:
-            keep = (~reset_rows).to(torch.float32).contiguous()
+            keep = (~row_mask(reset_rows, B, k.device)).to(torch.float32).contiguous()
         _delta_scan_kernel[(B * H,)](
             k_c, v_c, r_c, a_c, alpha_c, write_c, erase_c,
             init, out, final, keep, L, H, -1 if reset_at is None else reset_at, DH=Dh,

@@ -122,6 +122,15 @@ class TimeEmbedding(nn.Module):
 MAX_DECAY = 5.0
 
 
+def row_mask(rows: torch.Tensor | slice, n: int, device) -> torch.Tensor:
+    """``reset_rows`` (a bool tensor, or a slice of the n rows) as a bool tensor."""
+    if isinstance(rows, slice):
+        mask = torch.zeros(n, dtype=torch.bool, device=device)
+        mask[rows] = True
+        return mask
+    return rows
+
+
 def delta_scan(
     k: torch.Tensor,       # (B, L, H, Dh) L2-normalised keys
     v: torch.Tensor,       # (B, L, H, Dh) values
@@ -132,7 +141,7 @@ def delta_scan(
     erase: torch.Tensor,   # (B, L, H) erase gate in [0, 1]
     init_state: torch.Tensor | None = None,  # (B, H, Dh, Dh)
     reset_at: int | None = None,
-    reset_rows: torch.Tensor | None = None,  # (B,) bool
+    reset_rows: torch.Tensor | slice | None = None,  # (B,) bool, or a slice
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One directional delta-RWKV scan.  Returns (outputs, final_state).
 
@@ -147,7 +156,7 @@ def delta_scan(
     outs = []
     for t in range(L):
         if t == reset_at:
-            state = state * (~reset_rows).to(state.dtype)[:, None, None, None]
+            state = state * (~row_mask(reset_rows, B, k.device)).to(state.dtype)[:, None, None, None]
         # Forget: decay each key channel of the state.
         state = state * alpha[:, t][:, :, None, :]
         # Delta-rule erase along direction a_t.
@@ -171,7 +180,7 @@ def delta_scan_chunked(
     init_state: torch.Tensor | None = None,
     chunk_size: int = 32,
     reset_at: int | None = None,
-    reset_rows: torch.Tensor | None = None,
+    reset_rows: torch.Tensor | slice | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunk-parallel delta-RWKV scan, mathematically identical to
     :func:`delta_scan` but sequential only across chunks.  A chunk boundary
@@ -225,7 +234,8 @@ def delta_scan_chunked(
     starts = list(range(0, L, chunk_size))
     if reset_at is not None and 0 <= reset_at < L:
         starts = [*range(0, reset_at, chunk_size), *range(reset_at, L, chunk_size)]
-        keep = (~reset_rows)[:, None].expand(B, H).reshape(B * H, 1, 1).to(work_dtype)
+        keep = (~row_mask(reset_rows, B, k.device))[:, None].expand(B, H)
+        keep = keep.reshape(B * H, 1, 1).to(work_dtype)
 
     outs = []
     for start, end in zip(starts, starts[1:] + [L]):
@@ -281,7 +291,7 @@ def run_delta_scan(
     alpha: torch.Tensor, write: torch.Tensor, erase: torch.Tensor,
     init_state: torch.Tensor | None = None,
     reset_at: int | None = None,
-    reset_rows: torch.Tensor | None = None,
+    reset_rows: torch.Tensor | slice | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch to the scan implementation selected by ``config.scan_mode``.
 
@@ -297,6 +307,10 @@ def run_delta_scan(
             from .triton_scan import delta_scan_triton
 
             return delta_scan_triton(*args, chunk_size=config.chunk_size, **reset)
+        if config.scan_mode == "fla":
+            from .fla_scan import delta_scan_fla
+
+            return delta_scan_fla(*args, **reset)
         return delta_scan_chunked(*args, chunk_size=config.chunk_size, **reset)
 
 
@@ -394,17 +408,18 @@ class BiDeltaTimeMix(nn.Module):
                 suffix_state if suffix_state is not None else empty,
             ])
 
-        def both_directions(*ys: torch.Tensor) -> torch.Tensor:
-            # alpha's dtype: float32 even when autocast halves the rest.
-            y = torch.stack([y.to(alpha.dtype) for y in ys])
-            return torch.cat([y, y.flip(2)], dim=1)
+        def both_directions(*ys: torch.Tensor) -> list[torch.Tensor]:
+            # alpha's dtype: float32 even when autocast halves the rest.  One
+            # tensor at a time, not stacked: unstacking outside a compiled
+            # graph (before the fla kernel) costs a stack-sized zero tensor
+            # per input in the backward pass.
+            return [torch.cat([y, y.flip(1)]).to(alpha.dtype) for y in ys]
 
         # The backward direction reads the block before the context, and starts
         # again from zero where the context begins.
         reset = {}
         if context_len:
-            reset = dict(reset_at=L - context_len,
-                         reset_rows=torch.arange(2 * B, device=x.device) >= B)
+            reset = dict(reset_at=L - context_len, reset_rows=slice(B, None))
         out, final_states = run_delta_scan(
             cfg, *both_directions(k, v, r_heads, a, alpha),
             *both_directions(write, erase), init_state, **reset)

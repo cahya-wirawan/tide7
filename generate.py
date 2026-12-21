@@ -33,7 +33,7 @@ def main() -> None:
     parser.add_argument("--confidence-threshold", type=float, default=0.9)
     parser.add_argument("--use-ema", action="store_true",
                         help="sample from EMA weights (usually better)")
-    parser.add_argument("--scan-mode", choices=["chunked", "sequential", "triton"],
+    parser.add_argument("--scan-mode", choices=["chunked", "sequential", "triton", "fla"],
                         default=None, help="override checkpoint scan implementation")
     parser.add_argument("--eos-id", type=int, default=None)
     parser.add_argument("--context-len", type=int, default=None,

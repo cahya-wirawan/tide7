@@ -66,6 +66,9 @@ class Tide7Config:
     #   "sequential" reference per-token loop (slowest, simplest)
     #   "triton"     fused Triton kernel, CUDA only (experimental; backward
     #                recomputes with the chunked scan)
+    #   "fla"        flash-linear-attention's chunked RWKV-7 kernel, CUDA
+    #                only, needs fla-core; fastest from a few hundred tokens,
+    #                accurate to ~1e-3 (TF32).  Ignores chunk_size.
     scan_mode: str = "chunked"
     chunk_size: int = 32  # tokens per chunk; capped at 32 for numerical
                           # stability under strong decay (see model.py)
@@ -80,7 +83,7 @@ class Tide7Config:
             self.d_ff = 2 * self.d_model
         if self.expert_d_ff is None:
             self.expert_d_ff = 2 * self.d_model
-        if self.scan_mode not in ("chunked", "sequential", "triton"):
+        if self.scan_mode not in ("chunked", "sequential", "triton", "fla"):
             raise ValueError(f"unknown scan_mode {self.scan_mode!r}")
         if not 1 <= self.chunk_size <= 32:
             raise ValueError("chunk_size must be in [1, 32] for numerical stability")
