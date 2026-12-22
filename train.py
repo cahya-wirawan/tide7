@@ -48,6 +48,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from tide7 import (DiffusionLossModule, Tide7, Tide7Config, diffusion_loss,
                    generate, preset)
+from tide7.codec import Codec
 
 BUILTIN_CORPUS = """
 the tide comes in and the tide goes out. the moon pulls the water and the
@@ -133,6 +134,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--token-dtype", choices=["uint16", "uint32"], default="uint16")
     p.add_argument("--vocab-size", type=int, default=None,
                    help="required with --token-file")
+    p.add_argument("--tokenizer", type=Path, default=None,
+                   help="tokenizer.json for --token-file (default: one next to the token "
+                        "file, if present); stored in checkpoints, encodes --prompt")
     p.add_argument("--val-fraction", type=float, default=0.05,
                    help="held out from the end of the data for eval (0 disables)")
     # Model
@@ -147,6 +151,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--block-local-context", action="store_true",
                    help="encode context in block-sized segments, so that generation can "
                         "carry the state forward exactly (new models only)")
+    p.add_argument("--head-rank", type=int, default=None,
+                   help="rank of the factorised vocabulary head (new models only; the "
+                        "preset's otherwise, e.g. 64 for mini: raise it for large vocabularies)")
     p.add_argument("--classic-channel-mix", action="store_true",
                    help="wider channel mix: shared expert 4*d_model, gated "
                         "routed experts (default: 2*d_model, ungated)")
@@ -183,7 +190,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-every", type=int, default=500)
     p.add_argument("--save-every", type=int, default=1000)
     p.add_argument("--prompt", type=str, default="",
-                   help="character prompt to sample from after training (text mode)")
+                   help="prompt to sample from after training (text, or token data "
+                        "with a tokenizer)")
     p.add_argument("--sample-tokens", type=int, default=128)
     p.add_argument("--sample-steps", type=int, default=8,
                    help="denoising steps per block when sampling")
@@ -209,6 +217,7 @@ def main() -> None:
 
     # ---- data --------------------------------------------------------------
     chars: list[str] | None = None
+    codec: Codec | None = None
     if args.token_file is not None:
         if args.vocab_size is None:
             raise SystemExit("--vocab-size is required with --token-file")
@@ -216,6 +225,12 @@ def main() -> None:
 
         data = np.memmap(args.token_file, dtype=np.dtype(args.token_dtype), mode="r")
         vocab_size = args.vocab_size
+        tokenizer = args.tokenizer or args.token_file.parent / "tokenizer.json"
+        if args.tokenizer is not None or tokenizer.exists():
+            codec = Codec.load_tokenizer(tokenizer)
+            if codec.vocab_size > vocab_size:
+                raise SystemExit(f"the tokenizer has {codec.vocab_size} tokens, "
+                                 f"more than --vocab-size {vocab_size}")
     else:
         text = (args.text_file.read_text(encoding="utf-8")
                 if args.text_file else BUILTIN_CORPUS * 200)
@@ -223,6 +238,7 @@ def main() -> None:
         stoi = {c: i for i, c in enumerate(chars)}
         data = torch.tensor([stoi[c] for c in text], dtype=torch.long)
         vocab_size = len(chars)
+        codec = Codec(chars=chars)
 
     # ---- model -------------------------------------------------------------
     resume_checkpoint = None
@@ -244,6 +260,8 @@ def main() -> None:
             config.expert_gated = True
         config.absolute_positions = not args.no_absolute_positions
         config.block_local_context = args.block_local_context
+        if args.head_rank is not None:
+            config.head_rank = args.head_rank
     if args.block_size is not None:
         config.block_size = args.block_size
     if args.scan_mode is not None:
@@ -332,6 +350,7 @@ def main() -> None:
             "optimiser": optimiser.state_dict(),
             "step": step,
             "context_len": context_len,
+            "tokenizer": codec.to_json() if codec is not None else None,
         }, args.out)
 
     def evaluate(split) -> tuple[float, dict[str, float]]:
@@ -422,9 +441,8 @@ def main() -> None:
         print(f"saved checkpoint to {args.out}")
 
     # ---- sample ------------------------------------------------------------
-    if is_main and chars is not None and args.prompt:
-        stoi = {c: i for i, c in enumerate(chars)}
-        prompt_ids = [stoi[c] for c in args.prompt]
+    if is_main and codec is not None and args.prompt:
+        prompt_ids = codec.encode(args.prompt)
         for name, sampler_model in [("model", model), ("ema", ema_model)]:
             # Too short to be worth recompiling for the sampler's shapes.
             with (torch.compiler.set_stance("force_eager") if args.compile
@@ -436,7 +454,7 @@ def main() -> None:
                     temperature=0.9, seed=args.seed,
                     context_len=context_len,
                 )
-            text = "".join(chars[i] if i < len(chars) else "�" for i in ids.tolist())
+            text = codec.decode(ids.tolist())
             print(f"\n--- sample ({name}, {args.sample_steps} steps/block) ---\n{text}")
 
     if distributed:

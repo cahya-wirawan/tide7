@@ -30,7 +30,8 @@ python train.py --preset mini --text-file corpus.txt --batch-size 64 --lr 1e-3 -
 # Byte-level BPE (16k, digits split) on FineWeb-Edu sample-10BT shards, streamed one at a
 # time (~0.8B tokens and 1.6 GB of uint16 per shard); then train with --token-file
 python prepare_bpe.py --shards 3 --out-dir data/fineweb-edu-bpe16k
-python train.py --preset mini --token-file data/fineweb-edu-bpe16k/tokens.bin --vocab-size 16384 ...
+python train.py --preset mini --token-file data/fineweb-edu-bpe16k/tokens.bin --vocab-size 16384 --head-rank 256 ...
+python generate.py --checkpoint bpe.pt --prompt "The history of" --use-ema   # the checkpoint stores the tokenizer
 
 # Scan benchmark; also prints max error against the sequential reference
 python benchmarks/bench_scan.py [--device cuda]
@@ -43,6 +44,9 @@ python benchmarks/transformer_baseline.py compare --text-file corpus.txt tide.pt
 # Readability of generated text (real-word and distinct-word shares) for TIDE-7 or Transformer
 # checkpoints on the same held-out prompts; add :CONTEXT_LEN for checkpoints that predate context_len
 python benchmarks/generation_quality.py --text-file corpus.txt tide.pt t32.pt old256.pt:256
+# Token checkpoints take --token-file instead (lengths in tokens; compare adds bits per byte from meta.json)
+python benchmarks/transformer_baseline.py compare --token-file data/fineweb-edu-bpe16k/tokens.bin bpe.pt:256
+python benchmarks/generation_quality.py --token-file data/fineweb-edu-bpe16k/tokens.bin bpe.pt bpe.pt:256:carry
 ```
 
 No linter, formatter or package build is configured. Scripts import `tide7` from the repo root, so run them from there.
@@ -86,7 +90,7 @@ Any change to the recurrence, including the `reset_at` restart, must be made in 
 
 **Validation.** `train.py` holds out the last `--val-fraction` (default 0.05) of the token stream and prints train and val eval losses, overall and per noise band. Two cases where the val loss is not a real held-out measure: the built-in corpus (one paragraph repeated 200 times), and resuming a checkpoint that was trained with a smaller `--val-fraction`.
 
-**Checkpoints** are dicts with `config`, `chars` (None for token data), `model`, `ema`, `optimiser`, `step`. `generate.py` and `train.py --resume` rebuild the model from the saved `config` (`--preset` is ignored on resume). Always load saved configs with `Tide7Config.from_dict`, which fills in fields that older checkpoints lack. In char mode the vocabulary is derived from the text plus `--prompt`; resuming with a different vocabulary is rejected. On resume, `--steps` means additional steps and the LR schedule restarts.
+**Checkpoints** are dicts with `config`, `chars` (None for token data), `model`, `ema`, `optimiser`, `step`, `context_len`, and `tokenizer` (the tokenizer's JSON for token data, taken from `--tokenizer` or a `tokenizer.json` next to the token file; else None). `tide7/codec.py`'s `Codec.from_checkpoint` turns either into text-to-ids and back, and the scripts use it for prompts and output. `--head-rank` (new models only) sets the vocabulary head's rank: the presets' small ranks (64 for `mini`) suit characters, not a 16k vocabulary. `generate.py` and `train.py --resume` rebuild the model from the saved `config` (`--preset` is ignored on resume). Always load saved configs with `Tide7Config.from_dict`, which fills in fields that older checkpoints lack. In char mode the vocabulary is derived from the text plus `--prompt`; resuming with a different vocabulary is rejected. On resume, `--steps` means additional steps and the LR schedule restarts.
 
 ## Known issues
 

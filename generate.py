@@ -4,8 +4,11 @@ Character-level checkpoint:
 
     python generate.py --checkpoint checkpoints/tide7.pt --prompt "the tide "
 
-Token-level checkpoint (prompt as comma-separated token ids):
+Token-level checkpoint: a text prompt needs a tokenizer, which train.py
+stores in the checkpoint when it has one (or give --tokenizer); without one,
+give the prompt as comma-separated token ids:
 
+    python generate.py --checkpoint checkpoints/bpe.pt --prompt "The history of"
     python generate.py --checkpoint checkpoints/base.pt --prompt-ids 464,3290
 """
 
@@ -17,13 +20,16 @@ from pathlib import Path
 import torch
 
 from tide7 import Tide7, Tide7Config, generate
+from tide7.codec import Codec
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--prompt", type=str, default="",
-                        help="character prompt (checkpoint must contain chars)")
+                        help="text prompt (character checkpoint, or one with a tokenizer)")
+    parser.add_argument("--tokenizer", type=Path, default=None,
+                        help="tokenizer.json, for token checkpoints that do not store one")
     parser.add_argument("--prompt-ids", type=str, default="",
                         help="comma-separated token ids")
     parser.add_argument("--max-new-tokens", type=int, default=256)
@@ -61,17 +67,17 @@ def main() -> None:
             # train.py's default context length is the block size.
             context_len = checkpoint.get("context_len", config.block_size)
 
-    chars = checkpoint.get("chars")
+    codec = Codec.from_checkpoint(checkpoint, args.tokenizer)
     if args.prompt_ids:
         prompt_ids = [int(x) for x in args.prompt_ids.split(",") if x.strip()]
-    elif chars is not None and args.prompt:
-        stoi = {c: i for i, c in enumerate(chars)}
-        missing = [c for c in args.prompt if c not in stoi]
-        if missing:
-            raise SystemExit(f"prompt contains characters not in vocab: {missing}")
-        prompt_ids = [stoi[c] for c in args.prompt]
+    elif codec is not None and args.prompt:
+        try:
+            prompt_ids = codec.encode(args.prompt)
+        except ValueError as exc:
+            raise SystemExit(f"prompt: {exc}")
     else:
-        raise SystemExit("provide --prompt (character checkpoint) or --prompt-ids")
+        raise SystemExit("provide --prompt (character checkpoint, or one with a "
+                         "tokenizer) or --prompt-ids")
 
     ids = generate(
         model, prompt_ids, max_new_tokens=args.max_new_tokens,
@@ -79,8 +85,8 @@ def main() -> None:
         top_p=args.top_p, confidence_threshold=args.confidence_threshold,
         eos_id=args.eos_id, seed=args.seed, context_len=context_len,
     )
-    if chars is not None:
-        print("".join(chars[i] if i < len(chars) else "�" for i in ids.tolist()))
+    if codec is not None:
+        print(codec.decode(ids.tolist()))
     else:
         print(",".join(str(i) for i in ids.tolist()))
 

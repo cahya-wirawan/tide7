@@ -10,11 +10,17 @@ trainer (any train.py arguments work):
 It is slower to get going than TIDE-7: with small batches or --lr 3e-3 it stalls
 at character frequencies (about 2.86 nats on text8).  Check the loss gets past it.
 
-Compare character-level checkpoints on identical held-out passages.  Each is
-given as PATH:CONTEXT_LEN, with the context length it was trained with:
+Compare checkpoints on identical held-out passages.  Each is given as
+PATH:CONTEXT_LEN, with the context length it was trained with:
 
     python benchmarks/transformer_baseline.py compare --text-file corpus.txt \
         tide.pt:256 t256.pt:256
+    python benchmarks/transformer_baseline.py compare \
+        --token-file data/fineweb-edu-bpe16k/tokens.bin bpe.pt:256
+
+Character checkpoints read --text-file; token checkpoints read --token-file
+(the same file and tokenizer they were trained on), and with a meta.json from
+prepare_bpe.py next to it the loss is also given in bits per byte.
 
 Embeddings, time conditioning, heads, loss and data are shared with TIDE-7;
 only the layers differ, and positions, which are rotary.  As in TIDE-7, context never sees the target block,
@@ -23,6 +29,7 @@ while the block sees the context and, in both directions, itself.
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -148,8 +155,7 @@ class TransformerDenoiser(Tide7):
 
 
 def load_model(path, device):
-    """A character-level TIDE-7 or Transformer checkpoint, in eval mode, and
-    the checkpoint dict."""
+    """A TIDE-7 or Transformer checkpoint, in eval mode, and the checkpoint dict."""
     saved = torch.load(path, map_location=device, weights_only=False)
     is_transformer = any(".Wqkv." in key for key in saved["model"])
     config = Tide7Config.from_dict(saved["config"])
@@ -190,7 +196,10 @@ def compare(argv: list[str]) -> None:
 
     parser = argparse.ArgumentParser(prog="transformer_baseline.py compare")
     parser.add_argument("checkpoints", nargs="+", metavar="PATH:CONTEXT_LEN")
-    parser.add_argument("--text-file", type=Path, required=True)
+    data = parser.add_mutually_exclusive_group(required=True)
+    data.add_argument("--text-file", type=Path, help="for character checkpoints")
+    data.add_argument("--token-file", type=Path, help="for token checkpoints")
+    parser.add_argument("--token-dtype", choices=["uint16", "uint32"], default="uint16")
     parser.add_argument("--val-fraction", type=float, default=0.05)
     parser.add_argument("--passages", type=int, default=4096)
     parser.add_argument("--recent", type=int, default=32,
@@ -199,8 +208,20 @@ def compare(argv: list[str]) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     specs = [(path, int(n)) for path, n in
              (item.rsplit(":", 1) for item in args.checkpoints)]
-    text = args.text_file.read_text(encoding="utf-8")
-    text = text[len(text) - int(len(text) * args.val_fraction):]
+    if args.text_file is not None:
+        text = args.text_file.read_text(encoding="utf-8")
+        text = text[len(text) - int(len(text) * args.val_fraction):]
+        bytes_per_token = None
+    else:
+        import json
+
+        import numpy as np
+
+        text = np.memmap(args.token_file, dtype=np.dtype(args.token_dtype), mode="r")
+        text = text[len(text) - int(len(text) * args.val_fraction):]
+        meta = args.token_file.parent / "meta.json"
+        bytes_per_token = (json.loads(meta.read_text())["bytes_per_token"]
+                           if meta.exists() else None)
     longest = max(n for _, n in specs)
 
     def error(x):
@@ -211,12 +232,19 @@ def compare(argv: list[str]) -> None:
     for path, n in specs:
         model, saved = load_model(path, device)
         config = model.config
-        stoi = {c: i for i, c in enumerate(saved["chars"])}
+        if bool(saved.get("chars")) != (args.text_file is not None):
+            raise SystemExit(f"{path}: character checkpoints need --text-file, "
+                             "token checkpoints --token-file")
         generator = torch.Generator().manual_seed(0)
         size = longest + config.block_size
         starts = torch.randint(len(text) - size, (args.passages,), generator=generator)
-        ids = torch.tensor([[stoi[c] for c in text[s:s + size]]
-                            for s in starts.tolist()], device=device)
+        if args.text_file is not None:
+            stoi = {c: i for i, c in enumerate(saved["chars"])}
+            ids = torch.tensor([[stoi[c] for c in text[s:s + size]]
+                                for s in starts.tolist()], device=device)
+        else:
+            ids = torch.from_numpy(np.stack([text[s:s + size] for s in starts.tolist()])
+                                   .astype(np.int64)).to(device)
         context, block = ids[:, longest - n:longest], ids[:, longest:]
         # Up to 256 passages of 256 context characters per batch; fewer when longer.
         batch = max(16, 2 ** 16 // max(n, 256))
@@ -224,7 +252,9 @@ def compare(argv: list[str]) -> None:
         first = losses if first is None else first
         print(f"{path} (context {n}, {model.num_parameters():,} params)")
         print("              " + " ".join(f"{x:.3f}" for x in losses.mean(0).tolist())
-              + f"  mean {losses.mean():.4f}  vs first {error((losses - first).mean(1))}")
+              + f"  mean {losses.mean():.4f}  vs first {error((losses - first).mean(1))}"
+              + (f"  ({losses.mean() / math.log(2) / bytes_per_token:.4f} bits/byte)"
+                 if bytes_per_token else ""))
         if n > args.recent:
             # Keep the recent text; take everything older from another passage.
             swapped = context.clone()

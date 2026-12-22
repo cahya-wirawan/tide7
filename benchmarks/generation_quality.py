@@ -1,8 +1,17 @@
-"""How readable is generated text?  Scores character-level checkpoints
-(TIDE-7 or Transformer) on the same held-out prompts:
+"""How readable is generated text?  Scores checkpoints (TIDE-7 or
+Transformer) on the same held-out prompts:
 
     python benchmarks/generation_quality.py --text-file corpus.txt \
         tide.pt t32.pt other.pt:256
+    python benchmarks/generation_quality.py \
+        --token-file data/fineweb-edu-bpe16k/tokens.bin bpe.pt bpe.pt:256:carry
+
+Character checkpoints read --text-file.  Token checkpoints read --token-file,
+the file they were trained on, and need a tokenizer (stored by train.py, or
+--tokenizer); all must share it.  Lengths (context, --tokens) are then in
+tokens, and words are runs of letters, lowercased, so that punctuation and
+capitals do not count against a word; the vocabulary comes from the first
+--vocab-tokens tokens of the training part.
 
 Each checkpoint is PATH or PATH:CONTEXT_LEN.  Without a context length, the
 one the checkpoint records is used, else its block size; checkpoints from
@@ -29,6 +38,7 @@ defaults this takes about a minute per model on a GPU.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -39,18 +49,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import torch
 
 from tide7 import generate
+from tide7.codec import EOT, Codec
 from transformer_baseline import load_model
 
 
 MAX_CONTEXT = 4096  # prompts end at least this far into the held-out text
 
 
-def score(samples: list[str], vocabulary: set[str], min_word_len: int = 4
-          ) -> tuple[float, float, float, int]:
+def split_words(text: str) -> list[str]:
+    """Words of token-model text: lowercased runs of letters (any script)."""
+    return re.findall(r"[^\W\d_]+", text.replace(EOT, "\n").lower())
+
+
+def score(samples: list[str], vocabulary: set[str], min_word_len: int = 4,
+          words_of=str.split) -> tuple[float, float, float, int]:
     """(real-word share, its standard error across samples, distinct share,
     words counted) for ``samples``, skipping each sample's first and last
     word."""
-    per_sample = [[w for w in s.split()[1:-1] if len(w) >= min_word_len]
+    per_sample = [[w for w in words_of(s)[1:-1] if len(w) >= min_word_len]
                   for s in samples]
     words = [w for ws in per_sample for w in ws]
     if not words:
@@ -66,12 +82,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("checkpoints", nargs="+", metavar="PATH[:CONTEXT_LEN]")
-    parser.add_argument("--text-file", type=Path, required=True)
+    data = parser.add_mutually_exclusive_group(required=True)
+    data.add_argument("--text-file", type=Path, help="for character checkpoints")
+    data.add_argument("--token-file", type=Path, help="for token checkpoints")
+    parser.add_argument("--token-dtype", choices=["uint16", "uint32"], default="uint16")
+    parser.add_argument("--tokenizer", type=Path, default=None,
+                        help="tokenizer.json, for token checkpoints that do not store one")
+    parser.add_argument("--vocab-tokens", type=int, default=20_000_000,
+                        help="training tokens decoded to build the word list (token data)")
     parser.add_argument("--val-fraction", type=float, default=0.05,
                         help="held-out tail the prompts come from (as train.py)")
     parser.add_argument("--prompts", type=int, default=32)
     parser.add_argument("--tokens", type=int, default=192,
-                        help="characters to generate per prompt")
+                        help="characters (or tokens) to generate per prompt")
     parser.add_argument("--steps-per-block", type=int, default=16)
     parser.add_argument("--temperature", type=float, default=0.9)
     parser.add_argument("--use-ema", action="store_true")
@@ -82,12 +105,6 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    text = args.text_file.read_text(encoding="utf-8")
-    split = len(text) - int(len(text) * args.val_fraction)
-    counts = Counter(text[:split].split())
-    vocabulary = {w for w, c in counts.items() if c >= args.min_count}
-    held_out = text[split:]
 
     models = []
     for item in args.checkpoints:
@@ -100,9 +117,31 @@ def main() -> None:
             model.load_state_dict(saved["ema"])
         context_len = (int(given) if given else
                        saved.get("context_len", model.config.block_size))
-        if not saved.get("chars"):
-            raise SystemExit(f"{path} is not a character-level checkpoint")
-        models.append((path, model, saved["chars"], context_len, mode == "carry"))
+        codec = Codec.from_checkpoint(saved, args.tokenizer)
+        if codec is None or codec.is_chars != (args.text_file is not None):
+            raise SystemExit(f"{path}: character checkpoints need --text-file, token "
+                             "checkpoints --token-file and a tokenizer")
+        models.append((path, model, codec, context_len, mode == "carry"))
+    codec = models[0][2]
+    if any(c.to_json() != codec.to_json() or c.chars != codec.chars for _, _, c, _, _ in models):
+        raise SystemExit("all checkpoints must share one vocabulary")
+
+    if args.text_file is not None:
+        text = args.text_file.read_text(encoding="utf-8")
+        split = len(text) - int(len(text) * args.val_fraction)
+        counts = Counter(text[:split].split())
+        held_out = codec.encode(text[split:])
+        words_of = str.split
+    else:
+        import numpy as np
+
+        stream = np.memmap(args.token_file, dtype=np.dtype(args.token_dtype), mode="r")
+        split = len(stream) - int(len(stream) * args.val_fraction)
+        counts = Counter(split_words(codec.decode(
+            stream[:min(split, args.vocab_tokens)].tolist())))
+        held_out = stream[split:]
+        words_of = split_words
+    vocabulary = {w for w, c in counts.items() if c >= args.min_count}
 
     # Prompts end at the same places for every model and in every run (for a
     # given seed and text); each model sees as much text before that point as
@@ -114,23 +153,23 @@ def main() -> None:
                                         (args.prompts,), generator=generator)).tolist()
 
     real, error, distinct, n = score(
-        [held_out[end:end + args.tokens] for end in ends], vocabulary,
-        args.min_word_len)
+        [codec.decode([int(x) for x in held_out[end:end + args.tokens]]) for end in ends],
+        vocabulary,
+        args.min_word_len, words_of)
     print(f"real text (reference)\n"
           f"    real words {100 * real:.1f}% +- {100 * error:.1f}  "
           f"distinct {100 * distinct:.1f}%  ({n} words)")
 
-    for path, model, chars, context_len, carry in models:
-        stoi = {c: i for i, c in enumerate(chars)}
+    for path, model, codec, context_len, carry in models:
         samples = []
         for i, end in enumerate(ends):
-            prompt = [stoi[c] for c in held_out[end - context_len:end]]
+            prompt = [int(x) for x in held_out[end - context_len:end]]
             ids = generate(model, prompt, max_new_tokens=args.tokens,
                            steps_per_block=args.steps_per_block,
                            temperature=args.temperature, seed=args.seed + i,
                            context_len=0 if carry else context_len)
-            samples.append("".join(chars[j] for j in ids[len(prompt):].tolist()))
-        real, error, distinct, n = score(samples, vocabulary, args.min_word_len)
+            samples.append(codec.decode(ids[len(prompt):].tolist()))
+        real, error, distinct, n = score(samples, vocabulary, args.min_word_len, words_of)
         how = f"prompt {context_len}, state carried" if carry else f"context {context_len}"
         print(f"{path} ({how})\n"
               f"    real words {100 * real:.1f}% +- {100 * error:.1f}  "

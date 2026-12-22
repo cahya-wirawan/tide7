@@ -497,6 +497,39 @@ def test_all_blocks_loss_matches_each_block_as_target():
     _assert_same_grads(g_all, _grads(model), 1e-6)
 
 
+def test_codec_round_trips():
+    """Characters and a byte-level BPE tokenizer (if installed) map text to ids
+    and back; the checkpoint's stored form gives the same tokenizer."""
+    from tide7.codec import EOT, Codec
+
+    codec = Codec.from_checkpoint({"chars": list(" abc")})
+    assert codec.decode(codec.encode("cab a")) == "cab a" and codec.decode([9]) == "\ufffd"
+    try:
+        codec.encode("abd")
+        raise AssertionError("unknown characters must be rejected")
+    except ValueError:
+        pass
+    try:
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    except ImportError:
+        return
+    tokenizer = Tokenizer(models.BPE())
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    tokenizer.train_from_iterator(
+        ["The tide comes in.", "Café 2024 — tide!"] * 50,
+        trainer=trainers.BpeTrainer(vocab_size=300, special_tokens=[EOT],
+                                    initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+                                    show_progress=False))
+    codec = Codec(tokenizer=tokenizer)
+    stored = Codec.from_checkpoint({"chars": None, "tokenizer": codec.to_json()})
+    text = "The café tide 2024 🙂"
+    ids = stored.encode(text)
+    assert ids == codec.encode(text) and stored.decode(ids) == text
+    assert stored.decode(ids + [tokenizer.token_to_id(EOT)]) == text + EOT
+    assert Codec.from_checkpoint({"chars": None}) is None
+
+
 def test_no_positions_has_no_length_limit():
     model = small_model(0, absolute_positions=False).eval()
     assert model.pos is None and not any("pos." in n for n in model.state_dict())
