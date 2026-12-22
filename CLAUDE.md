@@ -13,6 +13,7 @@ source .venv/bin/activate              # Python 3.12 venv managed with uv
 #   uv pip install -r requirements.txt pytest "torch==2.12.0+cu126" \
 #     --extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match
 #   uv pip install fla-core==0.6.2   # optional: --scan-mode fla (CUDA)
+#   uv pip install "tokenizers<1" pyarrow   # optional: prepare_bpe.py (tokenizers 1.0 cannot train in Python)
 
 # Tests (run on CPU, a few seconds in total)
 python tests/test_tide7.py             # all tests, no pytest needed
@@ -25,6 +26,11 @@ python generate.py --checkpoint checkpoints/tide7.pt --prompt "the tide " --use-
 
 # Long GPU runs: add --compile (about 2x faster; up to ~90 s of compiling first)
 python train.py --preset mini --text-file corpus.txt --batch-size 64 --lr 1e-3 --bf16 --compile --steps 20000
+
+# Byte-level BPE (16k, digits split) on FineWeb-Edu sample-10BT shards, streamed one at a
+# time (~0.8B tokens and 1.6 GB of uint16 per shard); then train with --token-file
+python prepare_bpe.py --shards 3 --out-dir data/fineweb-edu-bpe16k
+python train.py --preset mini --token-file data/fineweb-edu-bpe16k/tokens.bin --vocab-size 16384 ...
 
 # Scan benchmark; also prints max error against the sequential reference
 python benchmarks/bench_scan.py [--device cuda]
